@@ -219,6 +219,7 @@ schedule-adjust-v-station-firebase-adminsdk-fbsvc-4ff4ea3c98.json
 
 # 自動生成されるStreamlitカスタムコンポーネント
 rt_editor/
+rt_editor_v*/
 options_editor/
 options_editor_v*/
 custom_editor_v*/

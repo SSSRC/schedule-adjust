@@ -497,6 +497,47 @@ def idx_to_time(i):
 time_master = [idx_to_time(i) for i in range(96)]
 
 
+ROLE_NORMALIZE_MAP = {
+    "top_admin": "top_admin",
+    "topadmin": "top_admin",
+    "最高管理者": "top_admin",
+    "👑 最高管理者": "top_admin",
+    "admin": "admin",
+    "administrator": "admin",
+    "管理者": "admin",
+    "🛠️ 管理者": "admin",
+    "user": "user",
+    "member": "user",
+    "ユーザー": "user",
+    "📝 ユーザー": "user",
+    "guest": "guest",
+    "ゲスト": "guest",
+    "👤 ゲスト": "guest",
+}
+
+ROLE_LABELS_JP = {
+    "top_admin": "👑 最高管理者",
+    "admin": "🛠️ 管理者",
+    "user": "📝 ユーザー",
+    "guest": "👤 ゲスト",
+}
+
+
+def normalize_role(raw_role):
+    """権限文字列の表記ゆれ（空白・大文字小文字・日本語表記）を吸収して正規化する"""
+    if raw_role is None:
+        return "guest"
+    s = str(raw_role).strip()
+    if not s:
+        return "guest"
+    low = s.lower()
+    if low in ROLE_NORMALIZE_MAP:
+        return ROLE_NORMALIZE_MAP[low]
+    if s in ROLE_NORMALIZE_MAP:
+        return ROLE_NORMALIZE_MAP[s]
+    return "guest"
+
+
 def sort_groups(lst, master):
     return sorted(lst, key=lambda x: master.index(x) if x in master else 999)
 
@@ -1294,20 +1335,20 @@ def render_copy_button(
 # ==========================================
 RT_EDITOR_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><style>
 body { font-family: sans-serif; margin: 0; padding: 0; background: transparent; }
-.editor-container { border: 1px solid #ccc; border-radius: 6px; overflow: hidden; background: #fff; }
-.toolbar { background: #f8f9fb; padding: 6px; border-bottom: 1px solid #ccc; display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
-.toolbar button { background: #fff; border: 1px solid #ccc; border-radius: 4px; padding: 4px 10px; font-size: 13px; cursor: pointer; color: #333; transition: 0.2s; }
-.toolbar button:hover { background: #e9ecef; }
+.editor-container { border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; background: #fff; }
+.toolbar { background: #f8fafc; padding: 6px 8px; border-bottom: 1px solid #cbd5e1; display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+.toolbar button { background: #fff; border: 1px solid #cbd5e1; border-radius: 5px; padding: 4px 10px; font-size: 13px; cursor: pointer; color: #334155; transition: 0.15s; font-weight: 600; }
+.toolbar button:hover { background: #e2e8f0; }
 textarea { width: 100%; height: 120px; border: none; padding: 10px; font-size: 14px; resize: vertical; outline: none; box-sizing: border-box; font-family: inherit; line-height: 1.5; }
 </style></head><body>
 <div class="editor-container" id="app-root">
     <div class="toolbar">
         <button type="button" onclick="insertTag('<b>', '</b>')" title="太字"><b>B</b> 太字</button>
         <button type="button" onclick="insertTag('<i>', '</i>')" title="斜体"><i>I</i> 斜体</button>
-        <div style="width: 1px; height: 20px; background: #ccc; margin: 0 4px;"></div>
+        <div style="width: 1px; height: 20px; background: #cbd5e1; margin: 0 4px;"></div>
         <button type="button" onclick="insertRed()" title="赤文字"><span style="color:#FF4B4B; font-weight:bold;">A</span> 赤</button>
         <button type="button" onclick="insertBlue()" title="青文字"><span style="color:#2196F3; font-weight:bold;">A</span> 青</button>
-        <div style="width: 1px; height: 20px; background: #ccc; margin: 0 4px;"></div>
+        <div style="width: 1px; height: 20px; background: #cbd5e1; margin: 0 4px;"></div>
         <button type="button" onclick="insertLink()" title="リンク">🔗 リンク追加</button>
     </div>
     <textarea id="editor" placeholder="📝 イベントの説明や注意事項を入力..."></textarea>
@@ -1317,9 +1358,24 @@ function sendMessageToStreamlitClient(type, data) {
     window.parent.postMessage(Object.assign({isStreamlitMessage: true, type: type}, data), "*");
 }
 function init() { sendMessageToStreamlitClient("streamlit:componentReady", {apiVersion: 1}); }
-function setComponentValue(value) { sendMessageToStreamlitClient("streamlit:setComponentValue", {value: value, dataType: "json"}); }
 const editor = document.getElementById('editor');
-function sendValue() { setComponentValue(editor.value); }
+let lastSentVal = "";
+let debounceTimer = null;
+let initialized = false;
+
+function flushValue() {
+    clearTimeout(debounceTimer);
+    if (editor.value !== lastSentVal) {
+        lastSentVal = editor.value;
+        sendMessageToStreamlitClient("streamlit:setComponentValue", {value: lastSentVal, dataType: "json"});
+    }
+}
+
+editor.addEventListener('input', function() {
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(flushValue, 250);
+});
+
 function insertTag(startTag, endTag) {
     const start = editor.selectionStart; const end = editor.selectionEnd; const val = editor.value;
     const selected = val.substring(start, end);
@@ -1327,7 +1383,7 @@ function insertTag(startTag, endTag) {
     editor.focus();
     editor.selectionStart = start + startTag.length;
     editor.selectionEnd = end + startTag.length;
-    sendValue();
+    flushValue();
 }
 function insertRed() { insertTag("<span style='color:#FF4B4B; font-weight:bold;'>", "</span>"); }
 function insertBlue() { insertTag("<span style='color:#2196F3; font-weight:bold;'>", "</span>"); }
@@ -1340,13 +1396,18 @@ function insertLink() {
             const start = editor.selectionStart;
             const val = editor.value;
             editor.value = val.substring(0, start) + linkTag + val.substring(editor.selectionEnd);
-            sendValue();
+            flushValue();
         }
     }
 }
-editor.addEventListener('blur', sendValue);
 window.addEventListener("message", function(event) {
-    if (event.data.type === "streamlit:render") {
+    if (event.data && event.data.type === "streamlit:render") {
+        const args = event.data.args || {};
+        if (!initialized && typeof args.defaultValue === "string" && editor.value === "") {
+            editor.value = args.defaultValue;
+            lastSentVal = args.defaultValue;
+        }
+        initialized = true;
         sendMessageToStreamlitClient("streamlit:setFrameHeight", {height: document.getElementById('app-root').scrollHeight + 8});
     }
 });
@@ -3707,7 +3768,7 @@ sendMsg("streamlit:componentReady", {apiVersion: 1});
 def ensure_components():
     """各カスタムコンポーネントHTMLを最新状態で出力する"""
     specs = {
-        "rt_editor": RT_EDITOR_HTML,
+        "rt_editor_v2": RT_EDITOR_HTML,
         "auth_storage_v1": AUTH_STORAGE_HTML,
         "options_editor_v2": OPTIONS_EDITOR_V2_HTML,
         "custom_editor_v18": CUSTOM_EDITOR_V15_HTML,
@@ -3725,7 +3786,7 @@ def ensure_components():
 
 ensure_components()
 
-rt_editor = components.declare_component("rt_editor", path=os.path.join(BASE_DIR, "rt_editor"))
+rt_editor = components.declare_component("rt_editor", path=os.path.join(BASE_DIR, "rt_editor_v2"))
 auth_storage = components.declare_component("auth_storage", path=os.path.join(BASE_DIR, "auth_storage_v1"))
 options_editor = components.declare_component("options_editor", path=os.path.join(BASE_DIR, "options_editor_v2"))
 grid_editor = components.declare_component("grid_editor", path=os.path.join(BASE_DIR, "custom_editor_v18"))
@@ -3935,11 +3996,12 @@ def _do_logout():
 
 def render_top_navigation(user, unanswered_events):
     """メイン画面の上部を広く使えるよう、左サイドバーへメニューを集約し、折りたたみ時は左上「メニュー」ピルを強調表示する"""
-    role = user.get("role", "guest")
+    role = normalize_role(user.get("role", "guest"))
     active_groups = [str(user.get(f"group_{i}", "")).strip() for i in range(1, 5)]
     active_groups = [g for g in active_groups if g]
     group_txt = " / ".join(active_groups) if active_groups else "未所属"
     role_emoji = {"top_admin": "👑", "admin": "🛠️", "user": "📝", "guest": "👤"}.get(role, "👤")
+    role_label = ROLE_LABELS_JP.get(role, "👤 ゲスト")
 
     u_cnt = len(unanswered_events)
     menu_pill_txt = f"メニュー 🔴{u_cnt}" if u_cnt > 0 else "メニュー"
@@ -3974,8 +4036,9 @@ def render_top_navigation(user, unanswered_events):
         <div class="sb-user-card">
             <div style="font-size:14.5px; font-weight:800; color:#0f172a;">{role_emoji} {html_lib.escape(user.get("name", ""))} さん</div>
             <div style="font-size:11.5px; color:#475569; margin-top:3px;">{html_lib.escape(group_txt)}</div>
-            <div style="margin-top:6px;">
+            <div style="margin-top:6px; display:flex; gap:5px; flex-wrap:wrap;">
                 <span style="font-size:11px; background:#e2e8f0; color:#334155; padding:2px 8px; border-radius:999px; font-weight:700;">ID: {html_lib.escape(str(user.get("user_id", "")))}</span>
+                <span style="font-size:11px; background:#ecfdf5; color:#047857; border:1px solid #a7f3d0; padding:2px 8px; border-radius:999px; font-weight:700;">{html_lib.escape(role_label)}</span>
             </div>
         </div>
         """), unsafe_allow_html=True)
@@ -3988,6 +4051,9 @@ def render_top_navigation(user, unanswered_events):
                     st.session_state.target_ev_id = ""
                 st.session_state.current_menu = m_key
                 st.rerun()
+
+        if role == "guest":
+            st.caption("※イベントの新規作成は「📝 ユーザー」以上の権限で利用できます。")
 
         st.markdown("---")
         if st.button("🚪 ログアウト", key="sb_nav_logout", use_container_width=True):
@@ -4403,11 +4469,11 @@ def render_create_event_view(user):
             st.markdown("##### 📅 1. カレンダーに表示する【期間】")
             col1, col_m1, col2 = st.columns([10, 1, 10])
             with col1:
-                ev_start = st.date_input("開始日", label_visibility="collapsed")
+                ev_start = st.date_input("開始日", key="create_time_start", label_visibility="collapsed")
             with col_m1:
                 st.markdown("<div style='text-align:center; font-weight:bold; font-size:18px;'>〜</div>", unsafe_allow_html=True)
             with col2:
-                ev_end = st.date_input("終了日", label_visibility="collapsed")
+                ev_end = st.date_input("終了日", key="create_time_end", label_visibility="collapsed")
 
         with st.container(border=True):
             st.markdown("##### ⏰ 2. 1日あたりの対象【時間帯】")
@@ -4427,11 +4493,11 @@ def render_create_event_view(user):
             st.markdown("##### 📅 対象となる【期間】")
             col1, col_m1, col2 = st.columns([10, 1, 10])
             with col1:
-                ev_start = st.date_input("開始日", label_visibility="collapsed")
+                ev_start = st.date_input("開始日", key="create_dt_start", label_visibility="collapsed")
             with col_m1:
                 st.markdown("<div style='text-align:center; font-weight:bold; font-size:18px;'>〜</div>", unsafe_allow_html=True)
             with col2:
-                ev_end = st.date_input("終了日", label_visibility="collapsed")
+                ev_end = st.date_input("終了日", key="create_dt_end", label_visibility="collapsed")
     else:
         ev_type = "options"
         if "opt_count" not in st.session_state:
@@ -4527,7 +4593,7 @@ def render_create_event_view(user):
         skip_slack = st.checkbox("🔕 Slackに通知を送らない（ひっそり作成してURLで直接招待する）", value=False, key="skip_slack")
 
     st.markdown("##### 📝 イベントの説明・備考")
-    ev_desc_raw = rt_editor(key="desc_editor")
+    ev_desc_raw = rt_editor(key="desc_editor_v2")
     ev_desc = ev_desc_raw if ev_desc_raw else ""
 
     if st.button("🚀 イベントを作成", use_container_width=True, type="primary"):
@@ -4576,6 +4642,7 @@ def render_create_event_view(user):
                 st.session_state.last_created_ev = {"id": created_event_id, "title": ev_title}
                 if "opt_count" in st.session_state:
                     del st.session_state.opt_count
+                st.toast(f"🎉 イベント「{ev_title}」を作成しました！", icon="✅")
             except Exception as e:
                 st.error(f"❌ イベントの作成に失敗しました: {e}")
 
@@ -4603,7 +4670,14 @@ def render_create_event_view(user):
 
 
 def render_admin_view(user):
-    st.title("⚙️ 管理者ダッシュボード")
+    c_adm_title, c_adm_act = st.columns([3, 1.2])
+    with c_adm_title:
+        st.title("⚙️ 管理者ダッシュボード")
+    with c_adm_act:
+        st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+        if st.button("➕ イベント新規作成へ", key="adm_jump_create", use_container_width=True, type="primary"):
+            st.session_state.current_menu = "create"
+            st.rerun()
     tab_manage, tab_users = st.tabs(["📝 イベント・アーカイブ管理", "👥 ユーザー管理"])
 
     with tab_manage:
@@ -4922,7 +4996,8 @@ def render_admin_view(user):
                 "user_id": "ユーザーID", "name": "氏名", "role": "権限",
                 "group_1": "プロジェクト", "group_2": "系", "group_3": "委員会", "group_4": "役職",
             })
-            df_u["権限"] = df_u["権限"].replace({"top_admin": "👑 最高管理者", "admin": "🛠️ 管理者", "user": "📝 ユーザー", "guest": "👤 ゲスト"})
+            if "権限" in df_u.columns:
+                df_u["権限"] = df_u["権限"].apply(lambda r: ROLE_LABELS_JP.get(normalize_role(r), "👤 ゲスト"))
             display_cols = [c for c in ["ユーザーID", "氏名", "権限", "プロジェクト", "系", "委員会", "役職"] if c in df_u.columns]
             html_table = df_u[display_cols].to_html(index=False, border=0, classes="custom-tbl")
             table_html = (
@@ -4937,31 +5012,33 @@ def render_admin_view(user):
             st.markdown("---")
             st.subheader("🚨 ユーザー情報の更新 (ID・氏名・PINリセット等)")
             tgt_user = st.selectbox("対象ユーザー", all_users, format_func=lambda x: f"{x.get('name')} (ID: {x.get('user_id')})")
+            caller_role = normalize_role(user.get("role"))
+            tgt_role = normalize_role(tgt_user.get("role"))
 
             with st.form("admin_user_update"):
                 new_u_pin = st.text_input("新しいPIN (リセットする場合のみ入力)", type="password", autocomplete="new-password")
-                if user.get("role") == "top_admin":
+                if caller_role == "top_admin":
                     st.info("👑 最高管理者メニュー: ユーザーIDと氏名の変更が可能です。")
                     new_u_id = st.text_input("ユーザーID", value=tgt_user.get("user_id"))
                     new_u_name = st.text_input("氏名", value=tgt_user.get("name"))
                     role_opts = ["guest", "user", "admin"]
-                    if tgt_user.get("role") == "top_admin":
+                    if tgt_role == "top_admin":
                         st.info("※最高管理者の権限はここで変更できません。下の譲渡メニューを使用してください。")
                         new_u_role = "top_admin"
                     else:
-                        current_role = tgt_user.get("role") if tgt_user.get("role") in role_opts else "guest"
+                        current_role = tgt_role if tgt_role in role_opts else "guest"
                         new_u_role = st.selectbox("権限の変更", role_opts, index=role_opts.index(current_role))
                 else:
                     st.info("※権限（Role）やユーザーIDの変更は top_admin のみ可能です。")
                     new_u_id = tgt_user.get("user_id")
                     new_u_name = tgt_user.get("name")
-                    new_u_role = tgt_user.get("role")
+                    new_u_role = tgt_role
 
                 del_check = st.checkbox("💥 このユーザーを完全に削除する (復旧不可)")
 
                 if st.form_submit_button("更新/削除 実行", type="primary"):
                     if del_check:
-                        if tgt_user.get("role") == "top_admin":
+                        if tgt_role == "top_admin":
                             st.error("最高管理者は削除できません。先に譲渡してください。")
                         else:
                             uid = str(tgt_user["user_id"])
@@ -4974,7 +5051,7 @@ def render_admin_view(user):
                             st.toast(f"ユーザー {uid} を削除しました", icon="✅")
                             st.rerun()
                     else:
-                        if tgt_user.get("role") == "top_admin" and new_u_role != "top_admin":
+                        if tgt_role == "top_admin" and new_u_role != "top_admin":
                             st.error("最高管理者の権限は変更できません。")
                         else:
                             old_uid = str(tgt_user["user_id"])
@@ -5014,7 +5091,7 @@ def render_admin_view(user):
                             except Exception as e:
                                 st.error(f"更新中にエラーが発生しました: {e}")
 
-            if user.get("role") == "top_admin":
+            if caller_role == "top_admin":
                 st.markdown("---")
                 st.subheader("👑 最高管理者 (top_admin) の譲渡")
                 st.warning("⚠️ この操作を実行すると、あなたは `admin` に降格し、元に戻すことはできません。")
@@ -5079,7 +5156,8 @@ def _render_event_card(ev, mode_btn_prefix, btn_label):
             st.rerun()
 
 
-def render_dashboard_view(events):
+def render_dashboard_view(events, user):
+    role = normalize_role(user.get("role", "guest"))
     unanswered_open = []
     closed_unanswered = []
     seen_ids = set()
@@ -5097,18 +5175,45 @@ def render_dashboard_view(events):
     answered_events = [ev for ev in events if ev.get("is_answered")]
     confirmed_cnt = sum(1 for ev in events if parse_confirmed_info(ev.get("confirmed_info")))
 
-    st.subheader("📋 イベント一覧")
+    # サイドバーが閉じている環境（スマホ等）でも迷わず新規作成・管理へ進めるよう一覧上部に直接配置
+    if role in ["admin", "top_admin"]:
+        c_hd, c_cr, c_ad = st.columns([2.2, 1.3, 1.1])
+        with c_hd:
+            st.subheader("📋 イベント一覧")
+        with c_cr:
+            if st.button("➕ イベントを新規作成", key="dash_btn_create", use_container_width=True, type="primary"):
+                st.session_state.current_menu = "create"
+                st.rerun()
+        with c_ad:
+            if st.button("⚙️ 管理者メニュー", key="dash_btn_admin", use_container_width=True):
+                st.session_state.current_menu = "admin"
+                st.rerun()
+    elif role == "user":
+        c_hd, c_cr = st.columns([2.5, 1.3])
+        with c_hd:
+            st.subheader("📋 イベント一覧")
+        with c_cr:
+            if st.button("➕ イベントを新規作成", key="dash_btn_create", use_container_width=True, type="primary"):
+                st.session_state.current_menu = "create"
+                st.rerun()
+    else:
+        st.subheader("📋 イベント一覧")
+
     st.markdown(
         _compact_html(f"""
         <div class="dash-stats">
             <span class="dash-stat-pill" style="background:#fef2f2; color:#b91c1c; border-color:#fecaca;">🔴 未回答 {len(unanswered_open)}件</span>
             <span class="dash-stat-pill" style="background:#ecfdf5; color:#047857; border-color:#a7f3d0;">✅ 回答済 {len(answered_events)}件</span>
             <span class="dash-stat-pill" style="background:#eff6ff; color:#1d4ed8; border-color:#bfdbfe;">🎉 開催決定 {confirmed_cnt}件</span>
-            <span class="menu-hint-banner">👈 左上「メニュー」から時間割・新規作成・ガイドへ</span>
+            <span class="menu-hint-banner">👈 左上「メニュー」から時間割登録・ガイドへ</span>
         </div>
         """),
         unsafe_allow_html=True,
     )
+
+    if not events:
+        st.info("現在表示できるイベントはありません。")
+        return
 
     c_left, c_right = st.columns(2)
     with c_left:
@@ -5593,7 +5698,10 @@ def render_grid_event_view(event, user, can_view_details, can_confirm, is_closed
                     f_g4 = st.multiselect("👑 役職", MASTER_G4_OPTS)
                 with f_col2:
                     f_g2 = st.multiselect("🔧 系", all_g2_sorted)
-                    f_names = st.multiselect("👤 特定の個人", all_names)
+                    if can_view_details:
+                        f_names = st.multiselect("👤 特定の個人", all_names)
+                    else:
+                        f_names = []
 
                 f_time = st.select_slider("⏰ 表示する時間帯", options=time_labels, value=(time_labels[0], time_labels[-1]))
                 if event_type in ["time", "date_timetable"] and len(date_objs) > 1:
@@ -5921,7 +6029,10 @@ def render_options_event_view(event, user, can_view_details, can_confirm, is_clo
                     f_g4 = st.multiselect("👑 役職", MASTER_G4_OPTS, key="f2_g4")
                 with f_col2:
                     f_g2 = st.multiselect("🔧 系", all_g2_sorted, key="f2_g2")
-                    f_names = st.multiselect("👤 特定の個人", all_names, key="f2_names")
+                    if can_view_details:
+                        f_names = st.multiselect("👤 特定の個人", all_names, key="f2_names")
+                    else:
+                        f_names = []
                 st.form_submit_button("✅ 絞り込みを適用", type="primary", use_container_width=True)
 
         if st.button("🔄 最新の回答を取得する", use_container_width=True, key=f"opt_refresh_{event_id}"):
@@ -6082,9 +6193,10 @@ def render_event_detail_view(user, events, user_map_fs, current_ev_id):
 
     is_closed = event.get("status") == "closed"
     is_private_event = event.get("is_private", False)
-    can_view_details = not (is_private_event and user.get("role") not in ["admin", "top_admin"])
+    user_role = normalize_role(user.get("role"))
+    can_view_details = not (is_private_event and user_role not in ["admin", "top_admin"])
     can_confirm = (
-        user.get("role") in ["admin", "top_admin"]
+        user_role in ["admin", "top_admin"]
         or str(event.get("created_by", "")) == str(user.get("user_id", ""))
     )
 
@@ -6189,7 +6301,19 @@ def main():
         render_login_view()
         return
 
+    # Firestore上の最新のユーザー権限・所属グループを自動同期（管理者が権限変更した際に再ログイン不要で即反映）
+    cur_uid = str(st.session_state.auth.get("user_id", ""))
+    fresh_users = _fetch_all_users_cached()
+    fresh_me = next((u for u in fresh_users if str(u.get("user_id", "")) == cur_uid), None)
+    if fresh_me:
+        synced_user = dict(fresh_me)
+        synced_user["role"] = normalize_role(synced_user.get("role"))
+        st.session_state.auth = synced_user
+    else:
+        st.session_state.auth["role"] = normalize_role(st.session_state.auth.get("role"))
+
     user = st.session_state.auth
+    user_role = normalize_role(user.get("role"))
     if "jump_to_event" in st.session_state:
         st.session_state.target_ev_id = st.session_state.jump_to_event
         st.session_state.current_menu = "dashboard"
@@ -6215,16 +6339,13 @@ def main():
         render_timetable_settings_view(user)
     elif cur_menu == "guide":
         render_guide_view()
-    elif cur_menu == "create" and user.get("role") in ["user", "admin", "top_admin"]:
+    elif cur_menu == "create" and user_role in ["user", "admin", "top_admin"]:
         render_create_event_view(user)
-    elif cur_menu == "admin" and user.get("role") in ["admin", "top_admin"]:
+    elif cur_menu == "admin" and user_role in ["admin", "top_admin"]:
         render_admin_view(user)
     else:
-        if not events:
-            st.info("現在表示できるイベントはありません。")
-            return
         if not current_ev_id:
-            render_dashboard_view(events)
+            render_dashboard_view(events, user)
         else:
             render_event_detail_view(user, events, user_map_fs, current_ev_id)
 

@@ -13,6 +13,8 @@ from google.cloud import firestore
 import threading
 import hashlib
 import random
+import copy
+import re
 import html as html_lib
 
 
@@ -32,6 +34,91 @@ MASTER_G2 = [
 ]
 MASTER_G3 = ["執行部", "新入生教育", "広報", "イベント", "会計"]
 MASTER_G4_OPTS = ["PMs (衛星)", "PMs (ロケット)", "シスマネ", "系長", "エンジン系長"]
+
+LEGACY_G2_ALIASES = {
+    "通信": "通信系", "熱": "熱系", "構造 (衛星)": "構造系", "構造（衛星）": "構造系",
+    "ミッション": "ミッション系", "姿勢": "姿勢系", "電源": "電源系", "C＆DH": "C＆DH系",
+    "電装": "COLOURS電装系", "構造 (ロケット)": "COLOURS構造系", "構造（ロケット）": "COLOURS構造系",
+    "推進": "COLOURS推進系", "燃焼": "COLOURS燃焼系",
+}
+
+DEFAULT_ORG_CONFIG = {
+    "allow_admin_manage": True,
+    "all_members_mention": "<!channel>",
+    "categories": {
+        "group_1": {
+            "label": "🚀 プロジェクト",
+            "items": [
+                {"name": "衛星", "parent_g1": [], "mention": "@cubesat"},
+                {"name": "ロケット", "parent_g1": [], "mention": "@rocket"},
+                {"name": "BizSat", "parent_g1": [], "mention": "@biz-sat"},
+            ],
+        },
+        "group_2": {
+            "label": "🔧 系",
+            "items": [
+                {"name": "ミッション系", "parent_g1": ["衛星"], "mention": "@mission"},
+                {"name": "電源系", "parent_g1": ["衛星"], "mention": "@eps"},
+                {"name": "構造系", "parent_g1": ["衛星"], "mention": "@str"},
+                {"name": "通信系", "parent_g1": ["衛星"], "mention": "@com"},
+                {"name": "姿勢系", "parent_g1": ["衛星"], "mention": "@shisei"},
+                {"name": "熱系", "parent_g1": ["衛星"], "mention": "@heat"},
+                {"name": "C＆DH系", "parent_g1": ["衛星"], "mention": "@cdh"},
+                {"name": "COLOURS燃焼系", "parent_g1": ["ロケット"], "mention": "@combustion"},
+                {"name": "COLOURS推進系", "parent_g1": ["ロケット"], "mention": "@simu"},
+                {"name": "COLOURS構造系", "parent_g1": ["ロケット"], "mention": "@structure"},
+                {"name": "COLOURS電装系", "parent_g1": ["ロケット"], "mention": "@avionics"},
+                {"name": "COLOURSエンジン系", "parent_g1": ["ロケット"], "mention": ""},
+            ],
+        },
+        "group_3": {
+            "label": "🏢 委員会",
+            "items": [
+                {"name": "執行部", "parent_g1": [], "mention": "@executives"},
+                {"name": "新入生教育", "parent_g1": [], "mention": "@sssup"},
+                {"name": "広報", "parent_g1": [], "mention": "@kouhou"},
+                {"name": "イベント", "parent_g1": [], "mention": "@event"},
+                {"name": "会計", "parent_g1": [], "mention": "@kaikei"},
+            ],
+        },
+        "group_4": {
+            "label": "👑 役職",
+            "items": [
+                {"name": "PMs (衛星)", "parent_g1": ["衛星"], "mention": "@pms"},
+                {"name": "ミッションシスマネ", "parent_g1": ["衛星"], "mention": ""},
+                {"name": "電源シスマネ", "parent_g1": ["衛星"], "mention": ""},
+                {"name": "構造シスマネ", "parent_g1": ["衛星"], "mention": ""},
+                {"name": "通信シスマネ", "parent_g1": ["衛星"], "mention": ""},
+                {"name": "姿勢シスマネ", "parent_g1": ["衛星"], "mention": ""},
+                {"name": "熱シスマネ", "parent_g1": ["衛星"], "mention": ""},
+                {"name": "C＆DHシスマネ", "parent_g1": ["衛星"], "mention": ""},
+                {"name": "PMs (ロケット)", "parent_g1": ["ロケット"], "mention": ""},
+                {"name": "燃焼系長", "parent_g1": ["ロケット"], "mention": ""},
+                {"name": "推進系長", "parent_g1": ["ロケット"], "mention": ""},
+                {"name": "構造系長", "parent_g1": ["ロケット"], "mention": ""},
+                {"name": "電装系長", "parent_g1": ["ロケット"], "mention": ""},
+                {"name": "エンジン系長", "parent_g1": ["ロケット"], "mention": ""},
+            ],
+        },
+    },
+    "umbrella_groups": [
+        {
+            "name": "シスマネ",
+            "category": "group_4",
+            "members": [
+                "ミッションシスマネ", "電源シスマネ", "構造シスマネ", "通信シスマネ",
+                "姿勢シスマネ", "熱シスマネ", "C＆DHシスマネ",
+            ],
+            "mention": "@managers",
+        },
+        {
+            "name": "系長",
+            "category": "group_4",
+            "members": ["燃焼系長", "推進系長", "構造系長", "電装系長", "エンジン系長"],
+            "mention": "",
+        },
+    ],
+}
 
 PERIODS_MASTER = [
     ("1限", "09:00〜", 36, 42, "p1"),
@@ -447,6 +534,62 @@ def _fetch_event_responses_raw_cached(event_id):
     return [doc.to_dict() for doc in docs]
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _fetch_org_config_cached():
+    base = copy.deepcopy(DEFAULT_ORG_CONFIG)
+    try:
+        col = db.collection("settings")
+        if col is None:
+            return base
+        doc = col.document("org_config").get()
+        if not doc or not getattr(doc, "exists", False):
+            return base
+        raw = doc.to_dict() or {}
+        if "allow_admin_manage" in raw:
+            base["allow_admin_manage"] = bool(raw["allow_admin_manage"])
+        if "all_members_mention" in raw:
+            base["all_members_mention"] = str(raw["all_members_mention"] or "")
+        raw_cats = raw.get("categories")
+        if isinstance(raw_cats, dict):
+            for ck in ["group_1", "group_2", "group_3", "group_4"]:
+                if ck in raw_cats and isinstance(raw_cats[ck], dict):
+                    if raw_cats[ck].get("label"):
+                        base["categories"][ck]["label"] = str(raw_cats[ck]["label"])
+                    if isinstance(raw_cats[ck].get("items"), list):
+                        cleaned_items = []
+                        for it in raw_cats[ck]["items"]:
+                            if isinstance(it, dict) and str(it.get("name", "")).strip():
+                                cleaned_items.append({
+                                    "name": str(it["name"]).strip(),
+                                    "parent_g1": [str(p).strip() for p in (it.get("parent_g1") or []) if str(p).strip()],
+                                    "mention": str(it.get("mention", "") or "").strip(),
+                                })
+                        base["categories"][ck]["items"] = cleaned_items
+        if isinstance(raw.get("umbrella_groups"), list):
+            cleaned_umb = []
+            for umb in raw["umbrella_groups"]:
+                if isinstance(umb, dict) and str(umb.get("name", "")).strip():
+                    cleaned_umb.append({
+                        "name": str(umb["name"]).strip(),
+                        "category": str(umb.get("category", "group_4")),
+                        "members": [str(m).strip() for m in (umb.get("members") or []) if str(m).strip()],
+                        "mention": str(umb.get("mention", "") or "").strip(),
+                    })
+            base["umbrella_groups"] = cleaned_umb
+    except Exception:
+        return copy.deepcopy(DEFAULT_ORG_CONFIG)
+    return base
+
+
+def get_org_config():
+    return copy.deepcopy(_fetch_org_config_cached())
+
+
+def save_org_config(cfg):
+    db.collection("settings").document("org_config").set(cfg)
+    invalidate_cache("org")
+
+
 def invalidate_cache(scope="all"):
     """指定されたスコープのFirestoreキャッシュを即時クリアする"""
     if scope in ("all", "users"):
@@ -456,6 +599,8 @@ def invalidate_cache(scope="all"):
     if scope in ("all", "responses"):
         _fetch_user_answered_ids_cached.clear()
         _fetch_event_responses_raw_cached.clear()
+    if scope in ("all", "org"):
+        _fetch_org_config_cached.clear()
 
 
 def backup_to_gas_async(action, payload=None):
@@ -467,6 +612,22 @@ def backup_to_gas_async(action, payload=None):
         except Exception as e:
             print(f"GAS backup failed: {e}")
     threading.Thread(target=_call, daemon=True).start()
+
+
+def batch_backup_users_to_gas_async(user_payloads):
+    """複数ユーザーの所属一括更新時にGASロック競合を避けて順次バックアップする"""
+    if not user_payloads:
+        return
+    items = [dict(p) for p in user_payloads]
+
+    def _seq_call():
+        for p in items:
+            try:
+                requests.post(GAS_URL, json={"action": "update_user", "payload": p}, timeout=20)
+            except Exception as e:
+                print(f"GAS batch user backup failed: {e}")
+
+    threading.Thread(target=_seq_call, daemon=True).start()
 
 
 def call_gas(action, payload=None, method="GET"):
@@ -542,23 +703,162 @@ def sort_groups(lst, master):
     return sorted(lst, key=lambda x: master.index(x) if x in master else 999)
 
 
-def expand_user_groups(user):
-    """ユーザーの全所属グループを展開して集合で返す"""
-    user_groups = []
-    for g_key in ["group_1", "group_2", "group_3", "group_4"]:
-        user_groups.extend([g.strip() for g in str(user.get(g_key, "")).split(",") if g.strip()])
-    exp = set(user_groups)
-    if any(m in user_groups for m in [
-        "ミッションシスマネ", "電源シスマネ", "構造シスマネ", "通信シスマネ",
-        "姿勢シスマネ", "熱シスマネ", "C＆DHシスマネ",
-    ]):
+def can_manage_org(user, org_cfg=None):
+    """所属・メンション管理画面へのアクセス可否を判定する"""
+    role = normalize_role((user or {}).get("role"))
+    if role == "top_admin":
+        return True
+    if role == "admin":
+        cfg = org_cfg if org_cfg is not None else get_org_config()
+        return bool(cfg.get("allow_admin_manage", True))
+    return False
+
+
+def get_category_label(org_cfg, cat_key):
+    return org_cfg.get("categories", {}).get(cat_key, {}).get("label", cat_key)
+
+
+def get_category_names(org_cfg, cat_key):
+    items = org_cfg.get("categories", {}).get(cat_key, {}).get("items", [])
+    return [it["name"] for it in items if it.get("name")]
+
+
+def get_child_options_for_projects(org_cfg, cat_key, selected_g1, extra_keep=None):
+    """選択中のプロジェクト(selected_g1)に紐づく項目＋共通項目＋現在保持中の項目を返す"""
+    sel_set = set(selected_g1 or [])
+    opts = []
+    for it in org_cfg.get("categories", {}).get(cat_key, {}).get("items", []):
+        nm = it.get("name", "")
+        if not nm:
+            continue
+        parents = it.get("parent_g1") or []
+        if not parents or sel_set.intersection(parents):
+            opts.append(nm)
+    for k in (extra_keep or []):
+        if k and k not in opts:
+            opts.append(k)
+    return list(dict.fromkeys(opts))
+
+
+def get_g4_target_options(org_cfg, extra_values=None):
+    """イベント対象指定・集計フィルター用の役職選択肢（まとめ枠＋個別役職）を返す"""
+    umb_names = [u["name"] for u in org_cfg.get("umbrella_groups", []) if u.get("name")]
+    g4_names = get_category_names(org_cfg, "group_4")
+    pm_first = [n for n in g4_names if "PM" in n]
+    rest_g4 = [n for n in g4_names if n not in pm_first]
+    merged = pm_first + umb_names + rest_g4 + list(extra_values or [])
+    return list(dict.fromkeys([m for m in merged if m]))
+
+
+def expand_umbrella_selection(selected_groups, org_cfg=None):
+    """選択されたグループ名リスト内のまとめ枠（シスマネ・系長等）を構成メンバーへ展開する"""
+    cfg = org_cfg if org_cfg is not None else get_org_config()
+    umb_map = {u["name"]: u.get("members", []) for u in cfg.get("umbrella_groups", []) if u.get("name")}
+    expanded = []
+    for g in (selected_groups or []):
+        if g in umb_map:
+            expanded.extend(umb_map[g])
+            expanded.append(g)
+        else:
+            expanded.append(g)
+    return list(dict.fromkeys(expanded))
+
+
+def normalize_slack_mention_token(raw_tok):
+    """
+    入力されたメンション文字列を (プレビュー表示用, Slack送信ペイロード用) に変換する。
+    """
+    s = str(raw_tok or "").strip()
+    if not s or s in ("なし", "none", "None"):
+        return ("", "")
+
+    low = s.lower().replace(" ", "")
+    if low in ("@channel", "!channel", "<!channel>"):
+        return ("@channel", "<!channel>")
+    if low in ("@here", "!here", "<!here>"):
+        return ("@here", "<!here>")
+    if low in ("@everyone", "!everyone", "<!everyone>"):
+        return ("@everyone", "<!everyone>")
+
+    if s.startswith("<!subteam^") and s.endswith(">"):
+        return (s, s)
+    if s.startswith("<@") and s.endswith(">"):
+        return (s, s)
+    if re.fullmatch(r"S[A-Z0-9]{7,}", s):
+        tok = f"<!subteam^{s}>"
+        return (tok, tok)
+    if re.fullmatch(r"U[A-Z0-9]{7,}", s):
+        tok = f"<@{s}>"
+        return (tok, tok)
+    if not s.startswith("@") and not s.startswith("<"):
+        s = "@" + s
+    return (s, s)
+
+
+def compute_event_mentions(is_all_members, t_g1, t_g2, t_g3, t_g4, org_cfg=None):
+    """イベント設定に応じて (プレビュー表示トークン配列, Slack送信文字列) を返す"""
+    cfg = org_cfg if org_cfg is not None else get_org_config()
+    preview_list = []
+    payload_list = []
+
+    if is_all_members:
+        raw_all = cfg.get("all_members_mention", "<!channel>")
+        for part in str(raw_all).split():
+            pv, pl = normalize_slack_mention_token(part)
+            if pv and pv not in preview_list:
+                preview_list.append(pv)
+            if pl and pl not in payload_list:
+                payload_list.append(pl)
+        return preview_list, " ".join(payload_list)
+
+    mention_lookup = {}
+    for ck in ["group_1", "group_2", "group_3", "group_4"]:
+        for it in cfg.get("categories", {}).get(ck, {}).get("items", []):
+            if it.get("name") and it.get("mention"):
+                mention_lookup[it["name"]] = it["mention"]
+    for umb in cfg.get("umbrella_groups", []):
+        if umb.get("name") and umb.get("mention"):
+            mention_lookup[umb["name"]] = umb["mention"]
+
+    selected_all = list(t_g1 or []) + list(t_g2 or []) + list(t_g3 or []) + list(t_g4 or [])
+    for g in selected_all:
+        canon = LEGACY_G2_ALIASES.get(g, g)
+        raw_m = mention_lookup.get(g) or mention_lookup.get(canon) or ""
+        for part in str(raw_m).split():
+            pv, pl = normalize_slack_mention_token(part)
+            if pv and pv not in preview_list:
+                preview_list.append(pv)
+            if pl and pl not in payload_list:
+                payload_list.append(pl)
+
+    return preview_list, " ".join(payload_list)
+
+
+def _expand_group_list_with_umbrellas(raw_groups, org_cfg=None):
+    cfg = org_cfg if org_cfg is not None else get_org_config()
+    normed = [LEGACY_G2_ALIASES.get(g, g) for g in raw_groups if g]
+    exp = set(raw_groups) | set(normed)
+    for umb in cfg.get("umbrella_groups", []):
+        u_name = umb.get("name", "")
+        u_members = set(umb.get("members") or [])
+        if u_name and exp.intersection(u_members):
+            exp.add(u_name)
+    if any("シスマネ" in g for g in exp):
         exp.add("シスマネ")
-    if any(k in user_groups for k in ["燃焼系長", "推進系長", "構造系長", "電装系長", "エンジン系長"]):
+    if any("系長" in g for g in exp):
         exp.add("系長")
     return exp
 
 
-def is_in_scope(user_groups_list, user_id, scope_str):
+def expand_user_groups(user, org_cfg=None):
+    """ユーザーの全所属グループを展開して集合で返す"""
+    user_groups = []
+    for g_key in ["group_1", "group_2", "group_3", "group_4"]:
+        user_groups.extend([g.strip() for g in str(user.get(g_key, "")).split(",") if g.strip()])
+    return _expand_group_list_with_umbrellas(user_groups, org_cfg=org_cfg)
+
+
+def is_in_scope(user_groups_list, user_id, scope_str, org_cfg=None):
     """ユーザーがイベントのターゲット範囲内か判定する"""
     if not scope_str or not str(scope_str).startswith("{"):
         return True
@@ -569,16 +869,9 @@ def is_in_scope(user_groups_list, user_id, scope_str):
         if not t_groups and not t_users:
             return True
 
-        exp_groups = set(user_groups_list)
-        if any(m in user_groups_list for m in [
-            "ミッションシスマネ", "電源シスマネ", "構造シスマネ", "通信シスマネ",
-            "姿勢シスマネ", "熱シスマネ", "C＆DHシスマネ",
-        ]):
-            exp_groups.add("シスマネ")
-        if any(k in user_groups_list for k in ["燃焼系長", "推進系長", "構造系長", "電装系長", "エンジン系長"]):
-            exp_groups.add("系長")
-
-        return any(g in exp_groups for g in t_groups) or (str(user_id) in [str(u) for u in t_users])
+        exp_groups = _expand_group_list_with_umbrellas(user_groups_list, org_cfg=org_cfg)
+        canon_targets = {LEGACY_G2_ALIASES.get(g, g) for g in t_groups} | set(t_groups)
+        return bool(exp_groups.intersection(canon_targets)) or (str(user_id) in [str(u) for u in t_users])
     except Exception:
         return True
 
@@ -917,12 +1210,14 @@ def fetch_responses_for_event(event_id, user_map):
     return flat_responses
 
 
-def filter_responses(all_res_data, f_names, f_g1, f_g2, f_g3, f_g4):
+def filter_responses(all_res_data, f_names, f_g1, f_g2, f_g3, f_g4, org_cfg=None):
     """回答者条件(名前・プロジェクト・系・委員会・役職)で回答リストを絞り込む"""
+    cfg = org_cfg if org_cfg is not None else get_org_config()
     filtered = []
     for r in all_res_data:
         u_g1 = [x.strip() for x in str(r.get("group_1", "")).split(",") if x.strip()]
-        u_g2 = [x.strip() for x in str(r.get("group_2", "")).split(",") if x.strip()]
+        u_g2_raw = [x.strip() for x in str(r.get("group_2", "")).split(",") if x.strip()]
+        u_g2 = list({LEGACY_G2_ALIASES.get(x, x) for x in u_g2_raw} | set(u_g2_raw))
         u_g3 = [x.strip() for x in str(r.get("group_3", "")).split(",") if x.strip()]
         u_g4 = [x.strip() for x in str(r.get("group_4", "")).split(",") if x.strip()]
         if f_names and r.get("user_name") not in f_names:
@@ -934,18 +1229,8 @@ def filter_responses(all_res_data, f_names, f_g1, f_g2, f_g3, f_g4):
         if f_g3 and not set(f_g3).intersection(set(u_g3)):
             continue
         if f_g4:
-            match_g4 = False
-            for fg in f_g4:
-                if fg == "シスマネ" and any("シスマネ" in ug for ug in u_g4):
-                    match_g4 = True
-                    break
-                if fg == "系長" and any("系長" in ug for ug in u_g4):
-                    match_g4 = True
-                    break
-                if fg in u_g4:
-                    match_g4 = True
-                    break
-            if not match_g4:
+            exp_g4 = _expand_group_list_with_umbrellas(u_g4, org_cfg=cfg)
+            if not set(f_g4).intersection(exp_g4):
                 continue
         filtered.append(r)
     return filtered
@@ -3885,20 +4170,20 @@ def render_login_view():
             reg_s = st.text_input("🔑 秘密の合言葉 (PINを忘れた時に使います)", key="reg_secret")
 
             st.markdown("---")
-            g1 = st.multiselect("🚀 プロジェクト", ["衛星", "ロケット", "BizSat"], key="reg_g1")
-            g2_opts, g4_opts = [], []
-            if "衛星" in g1:
-                g2_opts.extend(["ミッション系", "電源系", "構造系", "通信系", "姿勢系", "熱系", "C＆DH系"])
-                g4_opts.extend(["ミッションシスマネ", "電源シスマネ", "構造シスマネ", "通信シスマネ", "姿勢シスマネ", "熱シスマネ", "C＆DHシスマネ", "PMs (衛星)"])
-            if "ロケット" in g1:
-                g2_opts.extend(["COLOURS燃焼系", "COLOURS推進系", "COLOURS構造系", "COLOURS電装系", "COLOURSエンジン系"])
-                g4_opts.extend(["燃焼系長", "推進系長", "構造系長", "電装系長", "エンジン系長", "PMs (ロケット)"])
+            org_cfg = get_org_config()
+            g1_label = get_category_label(org_cfg, "group_1")
+            g2_label = get_category_label(org_cfg, "group_2")
+            g3_label = get_category_label(org_cfg, "group_3")
+            g4_label = get_category_label(org_cfg, "group_4")
 
-            g2_opts = list(dict.fromkeys(g2_opts))
-            g4_opts = list(dict.fromkeys(g4_opts))
-            g2 = st.multiselect("🔧 系", g2_opts, key="reg_g2")
-            g3 = st.multiselect("🏢 委員会", ["執行部", "新入生教育", "広報", "イベント", "会計"], key="reg_g3")
-            g4 = st.multiselect("👑 役職", g4_opts, key="reg_g4")
+            g1 = st.multiselect(g1_label, get_category_names(org_cfg, "group_1"), key="reg_g1")
+            g2_opts = get_child_options_for_projects(org_cfg, "group_2", g1)
+            g3_opts = get_category_names(org_cfg, "group_3")
+            g4_opts = get_child_options_for_projects(org_cfg, "group_4", g1)
+
+            g2 = st.multiselect(g2_label, g2_opts, key="reg_g2")
+            g3 = st.multiselect(g3_label, g3_opts, key="reg_g3")
+            g4 = st.multiselect(g4_label, g4_opts, key="reg_g4")
             reg_remember = st.checkbox("✅ 次回から自動ログインする", value=True, key="reg_remember")
 
             if st.button("✅ 登録してログイン", use_container_width=True, type="primary"):
@@ -4021,8 +4306,11 @@ def render_top_navigation(user, unanswered_events):
         ("profile", "👤 プロフィール設定"),
         ("guide", "📖 使い方ガイド"),
     ])
+    org_cfg = get_org_config()
     if role in ["admin", "top_admin"]:
         nav_items.append(("admin", "⚙️ 管理者メニュー"))
+    if can_manage_org(user, org_cfg):
+        nav_items.append(("org_manage", "🏢 所属・メンション管理"))
 
     if st.session_state.get("current_menu") not in [k for k, _ in nav_items]:
         st.session_state.current_menu = "dashboard"
@@ -4064,42 +4352,44 @@ def render_top_navigation(user, unanswered_events):
 # プロフィール・時間割設定・ガイド・新規作成・管理者画面
 # ==========================================
 def render_profile_view(user):
-    st.title("👤 プロフィール設定")
+    org_cfg = get_org_config()
+    if can_manage_org(user, org_cfg):
+        c_pf_title, c_pf_org = st.columns([2.6, 1.4])
+        with c_pf_title:
+            st.title("👤 プロフィール設定")
+        with c_pf_org:
+            st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+            if st.button("🏢 所属項目・メンション管理を開く", key="pf_to_org_manage", use_container_width=True, type="secondary"):
+                st.session_state.current_menu = "org_manage"
+                st.rerun()
+    else:
+        st.title("👤 プロフィール設定")
+
     st.write("登録情報や所属グループの更新を行います。（未所属にする場合は選択を解除してください）")
 
-    def_g1 = [x for x in user.get("group_1", "").split(", ") if x]
-    old_to_new_g2 = {
-        "通信": "通信系", "熱": "熱系", "構造 (衛星)": "構造系", "構造（衛星）": "構造系",
-        "ミッション": "ミッション系", "姿勢": "姿勢系", "電源": "電源系", "C＆DH": "C＆DH系",
-        "電装": "COLOURS電装系", "構造 (ロケット)": "COLOURS構造系", "構造（ロケット）": "COLOURS構造系",
-        "推進": "COLOURS推進系", "燃焼": "COLOURS燃焼系",
-    }
-    raw_def_g2 = [x.strip() for x in user.get("group_2", "").split(",") if x.strip()]
-    def_g2 = [old_to_new_g2.get(x, x) for x in raw_def_g2]
-    def_g3 = [x for x in user.get("group_3", "").split(", ") if x]
-    def_g4 = [x for x in user.get("group_4", "").split(", ") if x]
+    def_g1 = [x.strip() for x in str(user.get("group_1", "")).split(",") if x.strip()]
+    raw_def_g2 = [x.strip() for x in str(user.get("group_2", "")).split(",") if x.strip()]
+    def_g2 = [LEGACY_G2_ALIASES.get(x, x) for x in raw_def_g2]
+    def_g3 = [x.strip() for x in str(user.get("group_3", "")).split(",") if x.strip()]
+    def_g4 = [x.strip() for x in str(user.get("group_4", "")).split(",") if x.strip()]
+
+    g1_opts = list(dict.fromkeys(get_category_names(org_cfg, "group_1") + def_g1))
+    g3_opts = list(dict.fromkeys(get_category_names(org_cfg, "group_3") + def_g3))
 
     st.markdown("##### 📛 基本情報")
     upd_name = st.text_input("氏名（※ログインIDとしても使用されます）", value=user.get("name", ""))
 
-    upd_g1 = st.multiselect("🚀 プロジェクト", ["衛星", "ロケット", "BizSat"], default=def_g1, key="upd_g1")
-    upd_g2_opts, upd_g4_opts = [], []
-    if "衛星" in upd_g1:
-        upd_g2_opts.extend(["ミッション系", "電源系", "構造系", "通信系", "姿勢系", "熱系", "C＆DH系"])
-        upd_g4_opts.extend(["ミッションシスマネ", "電源シスマネ", "構造シスマネ", "通信シスマネ", "姿勢シスマネ", "熱シスマネ", "C＆DHシスマネ", "PMs (衛星)"])
-    if "ロケット" in upd_g1:
-        upd_g2_opts.extend(["COLOURS燃焼系", "COLOURS推進系", "COLOURS構造系", "COLOURS電装系", "COLOURSエンジン系"])
-        upd_g4_opts.extend(["燃焼系長", "推進系長", "構造系長", "電装系長", "PMs (ロケット)", "エンジン系長"])
+    upd_g1 = st.multiselect(get_category_label(org_cfg, "group_1"), g1_opts, default=def_g1, key="upd_g1")
+    upd_g2_opts = get_child_options_for_projects(org_cfg, "group_2", upd_g1, extra_keep=def_g2)
+    upd_g4_opts = get_child_options_for_projects(org_cfg, "group_4", upd_g1, extra_keep=def_g4)
 
-    upd_g2_opts = list(dict.fromkeys(upd_g2_opts))
-    upd_g4_opts = list(dict.fromkeys(upd_g4_opts))
     safe_def_g2 = [x for x in def_g2 if x in upd_g2_opts]
+    safe_def_g3 = [x for x in def_g3 if x in g3_opts]
     safe_def_g4 = [x for x in def_g4 if x in upd_g4_opts]
-    safe_def_g3 = [x for x in def_g3 if x in ["執行部", "新入生教育", "広報", "イベント", "会計"]]
 
-    upd_g2 = st.multiselect("🔧 系", upd_g2_opts, default=safe_def_g2, key="upd_g2")
-    upd_g3 = st.multiselect("🏢 委員会", ["執行部", "新入生教育", "広報", "イベント", "会計"], default=safe_def_g3, key="upd_g3")
-    upd_g4 = st.multiselect("👑 役職", upd_g4_opts, default=safe_def_g4, key="upd_g4")
+    upd_g2 = st.multiselect(get_category_label(org_cfg, "group_2"), upd_g2_opts, default=safe_def_g2, key="upd_g2")
+    upd_g3 = st.multiselect(get_category_label(org_cfg, "group_3"), g3_opts, default=safe_def_g3, key="upd_g3")
+    upd_g4 = st.multiselect(get_category_label(org_cfg, "group_4"), upd_g4_opts, default=safe_def_g4, key="upd_g4")
 
     st.markdown("---")
     st.markdown("##### 📅 外部カレンダー連携 (任意)")
@@ -4511,6 +4801,7 @@ def render_create_event_view(user):
                 st.session_state.opt_count += 1
                 st.rerun()
 
+    org_cfg = get_org_config()
     with st.container(border=True):
         st.markdown("##### 👥 参加メンバーの指定")
         is_all_members = st.checkbox("✅ 全員に公開する（デフォルト）", value=True, key="create_all_members")
@@ -4519,18 +4810,27 @@ def render_create_event_view(user):
 
         if not is_all_members:
             all_u = _fetch_all_users_cached()
-            all_g1 = sort_groups(list({g.strip() for u in all_u for g in str(u.get("group_1", "")).split(",") if g.strip()}), MASTER_G1)
-            all_g2 = sort_groups(list({g.strip() for u in all_u for g in str(u.get("group_2", "")).split(",") if g.strip()}), MASTER_G2)
-            all_g3 = sort_groups(list({g.strip() for u in all_u for g in str(u.get("group_3", "")).split(",") if g.strip()}), MASTER_G3)
+            cfg_g1 = get_category_names(org_cfg, "group_1")
+            cfg_g2 = get_category_names(org_cfg, "group_2")
+            cfg_g3 = get_category_names(org_cfg, "group_3")
+            extra_u_g1 = {g.strip() for u in all_u for g in str(u.get("group_1", "")).split(",") if g.strip()}
+            extra_u_g2 = {LEGACY_G2_ALIASES.get(g.strip(), g.strip()) for u in all_u for g in str(u.get("group_2", "")).split(",") if g.strip()}
+            extra_u_g3 = {g.strip() for u in all_u for g in str(u.get("group_3", "")).split(",") if g.strip()}
+            extra_u_g4 = {g.strip() for u in all_u for g in str(u.get("group_4", "")).split(",") if g.strip()}
+
+            all_g1 = sort_groups(list(set(cfg_g1) | extra_u_g1), cfg_g1)
+            all_g2 = sort_groups(list(set(cfg_g2) | extra_u_g2), cfg_g2)
+            all_g3 = sort_groups(list(set(cfg_g3) | extra_u_g3), cfg_g3)
+            all_g4_opts = get_g4_target_options(org_cfg, extra_values=sorted(extra_u_g4))
 
             st.markdown("<span style='font-size:13px; color:#555;'>※ここで指定したグループや個人のみにイベントが表示されます。</span>", unsafe_allow_html=True)
             col_t1, col_t2 = st.columns(2)
             with col_t1:
-                t_g1 = st.multiselect("🚀 プロジェクト", all_g1, key="tgt_g1")
-                t_g3 = st.multiselect("🏢 委員会", all_g3, key="tgt_g3")
-                t_g4 = st.multiselect("👑 役職", MASTER_G4_OPTS, key="tgt_g4")
+                t_g1 = st.multiselect(get_category_label(org_cfg, "group_1"), all_g1, key="tgt_g1")
+                t_g3 = st.multiselect(get_category_label(org_cfg, "group_3"), all_g3, key="tgt_g3")
+                t_g4 = st.multiselect(get_category_label(org_cfg, "group_4"), all_g4_opts, key="tgt_g4")
             with col_t2:
-                t_g2 = st.multiselect("🔧 系", all_g2, key="tgt_g2")
+                t_g2 = st.multiselect(get_category_label(org_cfg, "group_2"), all_g2, key="tgt_g2")
                 t_users = st.multiselect(
                     "👤 特定の個人",
                     sorted(all_u, key=lambda x: x.get("name", "")),
@@ -4538,50 +4838,37 @@ def render_create_event_view(user):
                     key="tgt_users",
                 )
 
-            expanded_g4 = []
-            for g in t_g4:
-                if g == "シスマネ":
-                    expanded_g4.extend(["ミッションシスマネ", "電源シスマネ", "構造シスマネ", "通信シスマネ", "姿勢シスマネ", "熱シスマネ", "C＆DHシスマネ", "シスマネ"])
-                elif g == "系長":
-                    expanded_g4.extend(["燃焼系長", "推進系長", "構造系長", "電装系長", "エンジン系長", "系長"])
-                else:
-                    expanded_g4.append(g)
-
+            expanded_g4 = expand_umbrella_selection(t_g4, org_cfg)
             target_scope_json = json.dumps({
                 "groups": t_g1 + t_g2 + t_g3 + expanded_g4,
                 "users": [u["user_id"] for u in t_users],
             })
 
-        preview_mentions = []
-        if is_all_members:
-            preview_mentions.append("@channel")
-        else:
-            if "衛星" in t_g1: preview_mentions.append("@cubesat")
-            if "ロケット" in t_g1: preview_mentions.append("@rocket")
-            if "BizSat" in t_g1: preview_mentions.append("@biz-sat")
-            if "通信系" in t_g2 or "通信" in t_g2: preview_mentions.append("@com")
-            if "熱系" in t_g2 or "熱" in t_g2: preview_mentions.append("@heat")
-            if "構造系" in t_g2 or "構造 (衛星)" in t_g2: preview_mentions.append("@str")
-            if "ミッション系" in t_g2 or "ミッション" in t_g2: preview_mentions.append("@mission")
-            if "姿勢系" in t_g2 or "姿勢" in t_g2: preview_mentions.append("@shisei")
-            if "電源系" in t_g2 or "電源" in t_g2: preview_mentions.append("@eps")
-            if "C＆DH系" in t_g2 or "C＆DH" in t_g2: preview_mentions.append("@cdh")
-            if "COLOURS電装系" in t_g2 or "電装" in t_g2: preview_mentions.append("@avionics")
-            if "COLOURS構造系" in t_g2 or "構造 (ロケット)" in t_g2: preview_mentions.append("@structure")
-            if "COLOURS推進系" in t_g2 or "推進" in t_g2: preview_mentions.append("@simu")
-            if "COLOURS燃焼系" in t_g2 or "燃焼" in t_g2: preview_mentions.append("@combustion")
-            if "PMs (衛星)" in t_g4: preview_mentions.append("@pms")
-            if "シスマネ" in t_g4: preview_mentions.append("@managers")
-            if "新入生教育" in t_g3: preview_mentions.append("@sssup")
-            if "執行部" in t_g3: preview_mentions.append("@executives")
-            if "広報" in t_g3: preview_mentions.append("@kouhou")
-            if "イベント" in t_g3: preview_mentions.append("@event")
-            if "会計" in t_g3: preview_mentions.append("@kaikei")
-            preview_mentions = list(dict.fromkeys(preview_mentions))
+        preview_mentions, auto_mention_payload = compute_event_mentions(
+            is_all_members, t_g1, t_g2, t_g3, t_g4, org_cfg=org_cfg
+        )
 
         st.markdown("---")
         st.markdown("##### 📣 Slackメンションのプレビュー")
         st.warning("⚠️ **注意:** 「プロジェクト」と「系」を両方選択すると、それぞれのグループ全体にメンションが飛びます。")
+        custom_mention_on = st.checkbox("✏️ このイベントだけメンション先を手動で書き換える", value=False, key="create_custom_mention_chk")
+        if custom_mention_on:
+            manual_mention_raw = st.text_input(
+                "送信するSlackメンション（スペース区切り・空欄でメンションなし）",
+                value=" ".join(preview_mentions),
+                placeholder="例: @cubesat <!subteam^S01234567> @here",
+                key="create_custom_mention_txt",
+            )
+            m_pv, m_pl = [], []
+            for part in manual_mention_raw.split():
+                pv, pl = normalize_slack_mention_token(part)
+                if pv and pv not in m_pv:
+                    m_pv.append(pv)
+                if pl and pl not in m_pl:
+                    m_pl.append(pl)
+            preview_mentions = m_pv
+            auto_mention_payload = " ".join(m_pl)
+
         if preview_mentions:
             st.code(" ".join(preview_mentions), language="text")
         else:
@@ -4610,7 +4897,7 @@ def render_create_event_view(user):
         elif not is_all_members and target_scope_json == '{"groups": [], "users": []}':
             st.error("対象メンバーを指定するか、「全員に公開する」にチェックを入れてください。")
         else:
-            mention_text = " ".join(preview_mentions).replace("@channel", " < !channel > ").replace(" ", "")
+            mention_text = auto_mention_payload
             deadline_str = f"{deadline_date.strftime('%Y-%m-%d')} {deadline_time.strftime('%H:%M')}"
             created_event_id = f"EV-{datetime.now().strftime('%m%d-%H%M%S')}-{random.randint(1000, 9999)}"
 
@@ -4669,10 +4956,624 @@ def render_create_event_view(user):
         st.code(share_url, language="text")
 
 
+def _parse_user_cat_groups(u_doc, cat_key):
+    vals = [x.strip() for x in str(u_doc.get(cat_key, "")).split(",") if x.strip()]
+    if cat_key == "group_2":
+        vals = [LEGACY_G2_ALIASES.get(x, x) for x in vals]
+    return list(dict.fromkeys(vals))
+
+
+def _update_users_group_membership(users_to_update):
+    """複数ユーザーの所属フィールドをFirestoreバッチ更新し、GASへ順次同期する"""
+    if not users_to_update:
+        return 0
+    batch = db.batch()
+    gas_list = []
+    cnt = 0
+    for u_item in users_to_update:
+        uid = str(u_item["user_id"])
+        upd_fields = {
+            "group_1": u_item["group_1"],
+            "group_2": u_item["group_2"],
+            "group_3": u_item["group_3"],
+            "group_4": u_item["group_4"],
+        }
+        batch.update(db.collection("users").document(uid), upd_fields)
+        gas_list.append({
+            "user_id": uid,
+            "name": u_item.get("name", ""),
+            **upd_fields,
+        })
+        cnt += 1
+        if cnt % 400 == 0:
+            batch.commit()
+            batch = db.batch()
+    if cnt % 400 != 0:
+        batch.commit()
+    invalidate_cache("users")
+    batch_backup_users_to_gas_async(gas_list)
+    return cnt
+
+
+def render_org_management_view(user):
+    """プロジェクト・系・委員会・役職の定義、所属メンバー割当、Slackメンション方法を一元管理する専用画面"""
+    org_cfg = get_org_config()
+    caller_role = normalize_role(user.get("role"))
+    if not can_manage_org(user, org_cfg):
+        st.error("この画面にアクセスする権限がありません。")
+        return
+
+    st.title("🏢 所属・メンション管理")
+    st.caption("プロフィールで選択できる所属項目（プロジェクト・系・委員会・役職）、誰がどこに所属するか、イベント作成時のSlackメンション方法を一括で設定できます。")
+
+    all_users = sorted(_fetch_all_users_cached(), key=lambda x: str(x.get("user_id", "")))
+
+    tab_names = [
+        "🏗️ 1. プロジェクト・系・役職の編集",
+        "👥 2. 誰が所属するか（メンバー割当）",
+        "📣 3. メンション方法の設定",
+    ]
+    if caller_role == "top_admin":
+        tab_names.append("🔐 4. 権限・初期値設定")
+
+    tabs = st.tabs(tab_names)
+
+    # =========================================================
+    # Tab 1: プロジェクト・系・委員会・役職・まとめ枠の編集
+    # =========================================================
+    with tabs[0]:
+        cat_keys = ["group_1", "group_2", "group_3", "group_4"]
+        cat_labels_map = {ck: get_category_label(org_cfg, ck) for ck in cat_keys}
+        sel_cat = st.radio(
+            "編集するカテゴリを選択",
+            options=cat_keys,
+            format_func=lambda ck: cat_labels_map[ck],
+            horizontal=True,
+            key="org_edit_cat_sel",
+        )
+
+        cat_obj = org_cfg["categories"][sel_cat]
+        items = cat_obj["items"]
+        g1_all_names = get_category_names(org_cfg, "group_1")
+        has_parent_cfg = sel_cat in ("group_2", "group_4")
+
+        # 所属人数の集計
+        member_counts = {}
+        for u in all_users:
+            for g_val in _parse_user_cat_groups(u, sel_cat):
+                member_counts[g_val] = member_counts.get(g_val, 0) + 1
+
+        st.markdown(f"#### 📋 現在の登録一覧（{html_lib.escape(cat_obj['label'])}）")
+        if items:
+            rows_disp = []
+            for idx, it in enumerate(items):
+                nm = it["name"]
+                p_list = it.get("parent_g1") or []
+                row_d = {
+                    "表示順": idx + 1,
+                    "名称": nm,
+                    "所属人数": f"{member_counts.get(nm, 0)} 名",
+                    "Slackメンション": it.get("mention") or "（なし）",
+                }
+                if has_parent_cfg:
+                    row_d["紐づく親プロジェクト"] = ", ".join(p_list) if p_list else "🌐 全プロジェクト共通"
+                rows_disp.append(row_d)
+            st.dataframe(pd.DataFrame(rows_disp), use_container_width=True, hide_index=True)
+        else:
+            st.info("まだ項目が登録されていません。下のフォームから追加してください。")
+
+        c_add, c_edit = st.columns(2)
+
+        with c_add:
+            with st.container(border=True):
+                st.markdown("##### ➕ 新しい所属項目を追加")
+                with st.form(f"add_cat_item_form_{sel_cat}", clear_on_submit=True):
+                    new_nm = st.text_input("項目名（例: 新プロジェクト / AI系 / 総務）")
+                    if has_parent_cfg:
+                        new_parents = st.multiselect(
+                            "紐づける親プロジェクト（空欄なら全プロジェクト共通で表示）",
+                            options=g1_all_names,
+                        )
+                    else:
+                        new_parents = []
+                    new_mention = st.text_input(
+                        "Slackメンション（任意）",
+                        placeholder="例: @ai-team または S01234ABCDE（空欄で通知なし）",
+                    )
+                    if st.form_submit_button("➕ この項目を追加する", type="primary", use_container_width=True):
+                        clean_nm = new_nm.strip().replace(",", "・")
+                        existing_names = [it["name"] for it in items]
+                        if not clean_nm:
+                            st.warning("項目名を入力してください。")
+                        elif clean_nm in existing_names:
+                            st.error(f"「{clean_nm}」は既に存在します。")
+                        else:
+                            items.append({
+                                "name": clean_nm,
+                                "parent_g1": new_parents,
+                                "mention": new_mention.strip(),
+                            })
+                            save_org_config(org_cfg)
+                            st.toast(f"✅ 「{clean_nm}」を追加しました！")
+                            st.rerun()
+
+        with c_edit:
+            with st.container(border=True):
+                st.markdown("##### ✏️ 既存項目の編集・並び替え・削除")
+                if not items:
+                    st.caption("編集できる項目がありません。")
+                else:
+                    item_names = [it["name"] for it in items]
+                    sel_idx = st.selectbox(
+                        "対象の項目を選択",
+                        options=list(range(len(items))),
+                        format_func=lambda i: f"{i + 1}. {items[i]['name']}（{member_counts.get(items[i]['name'], 0)}名）",
+                        key=f"edit_item_sel_{sel_cat}",
+                    )
+                    cur_item = items[sel_idx]
+                    old_name = cur_item["name"]
+
+                    ed_name = st.text_input("名称の変更", value=old_name, key=f"ed_nm_{sel_cat}_{sel_idx}")
+                    if has_parent_cfg:
+                        valid_p_def = [p for p in (cur_item.get("parent_g1") or []) if p in g1_all_names]
+                        ed_parents = st.multiselect(
+                            "紐づける親プロジェクト（空欄＝共通）",
+                            options=g1_all_names,
+                            default=valid_p_def,
+                            key=f"ed_par_{sel_cat}_{sel_idx}",
+                        )
+                    else:
+                        ed_parents = []
+                    ed_mention = st.text_input(
+                        "Slackメンション",
+                        value=cur_item.get("mention", ""),
+                        placeholder="例: @cubesat または <!subteam^S...>",
+                        key=f"ed_men_{sel_cat}_{sel_idx}",
+                    )
+                    sync_users_on_rename = st.checkbox(
+                        "✅ 名称変更時、所属中メンバーのプロフィールも自動で新名称へ更新する",
+                        value=True,
+                        key=f"ed_sync_{sel_cat}_{sel_idx}",
+                    )
+
+                    b_save, b_up, b_dn = st.columns([2, 1, 1])
+                    with b_save:
+                        if st.button("💾 変更を保存", key=f"btn_sv_{sel_cat}_{sel_idx}", type="primary", use_container_width=True):
+                            clean_ed = ed_name.strip().replace(",", "・")
+                            other_names = [it["name"] for i, it in enumerate(items) if i != sel_idx]
+                            if not clean_ed:
+                                st.warning("名称は空にできません。")
+                            elif clean_ed in other_names:
+                                st.error(f"「{clean_ed}」は既に別の項目として存在します。")
+                            else:
+                                items[sel_idx] = {
+                                    "name": clean_ed,
+                                    "parent_g1": ed_parents,
+                                    "mention": ed_mention.strip(),
+                                }
+                                # 親プロジェクト名が変更された場合、系・役職のparent_g1参照も自動追従
+                                if sel_cat == "group_1" and clean_ed != old_name:
+                                    for sub_ck in ("group_2", "group_4"):
+                                        for sub_it in org_cfg["categories"][sub_ck]["items"]:
+                                            sub_it["parent_g1"] = [
+                                                clean_ed if p == old_name else p
+                                                for p in (sub_it.get("parent_g1") or [])
+                                            ]
+                                # まとめ枠内の参照も自動追従
+                                if clean_ed != old_name:
+                                    for umb in org_cfg.get("umbrella_groups", []):
+                                        umb["members"] = [clean_ed if m == old_name else m for m in (umb.get("members") or [])]
+
+                                save_org_config(org_cfg)
+
+                                updated_u_cnt = 0
+                                if clean_ed != old_name and sync_users_on_rename:
+                                    to_upd = []
+                                    for u in all_users:
+                                        g_vals = _parse_user_cat_groups(u, sel_cat)
+                                        if old_name in g_vals:
+                                            new_vals = list(dict.fromkeys([clean_ed if x == old_name else x for x in g_vals]))
+                                            u_copy = {
+                                                "user_id": u["user_id"],
+                                                "name": u.get("name", ""),
+                                                "group_1": u.get("group_1", ""),
+                                                "group_2": ", ".join(_parse_user_cat_groups(u, "group_2")),
+                                                "group_3": u.get("group_3", ""),
+                                                "group_4": u.get("group_4", ""),
+                                            }
+                                            u_copy[sel_cat] = ", ".join(new_vals)
+                                            to_upd.append(u_copy)
+                                    updated_u_cnt = _update_users_group_membership(to_upd)
+
+                                msg_extra = f"（所属メンバー {updated_u_cnt} 名も自動更新）" if updated_u_cnt else ""
+                                st.toast(f"✅ 「{clean_ed}」を保存しました！{msg_extra}")
+                                st.rerun()
+
+                    with b_up:
+                        if st.button("⬆️ 上へ", key=f"btn_up_{sel_cat}_{sel_idx}", disabled=(sel_idx == 0), use_container_width=True):
+                            items[sel_idx - 1], items[sel_idx] = items[sel_idx], items[sel_idx - 1]
+                            save_org_config(org_cfg)
+                            st.rerun()
+                    with b_dn:
+                        if st.button("⬇️ 下へ", key=f"btn_dn_{sel_cat}_{sel_idx}", disabled=(sel_idx == len(items) - 1), use_container_width=True):
+                            items[sel_idx + 1], items[sel_idx] = items[sel_idx], items[sel_idx + 1]
+                            save_org_config(org_cfg)
+                            st.rerun()
+
+                    st.markdown("<hr style='margin:10px 0; border:0; border-top:1px dashed #e2e8f0;'>", unsafe_allow_html=True)
+                    rm_from_users = st.checkbox(
+                        f"削除時に現在所属中のメンバー（{member_counts.get(old_name, 0)}名）のプロフィールからも外す",
+                        value=True,
+                        key=f"rm_usr_{sel_cat}_{sel_idx}",
+                    )
+                    if st.button(f"🗑️ 「{old_name}」を削除する", key=f"btn_del_{sel_cat}_{sel_idx}", use_container_width=True):
+                        items.pop(sel_idx)
+                        if sel_cat == "group_1":
+                            for sub_ck in ("group_2", "group_4"):
+                                for sub_it in org_cfg["categories"][sub_ck]["items"]:
+                                    sub_it["parent_g1"] = [p for p in (sub_it.get("parent_g1") or []) if p != old_name]
+                        for umb in org_cfg.get("umbrella_groups", []):
+                            umb["members"] = [m for m in (umb.get("members") or []) if m != old_name]
+                        save_org_config(org_cfg)
+
+                        if rm_from_users:
+                            to_upd = []
+                            for u in all_users:
+                                g_vals = _parse_user_cat_groups(u, sel_cat)
+                                if old_name in g_vals:
+                                    new_vals = [x for x in g_vals if x != old_name]
+                                    u_copy = {
+                                        "user_id": u["user_id"],
+                                        "name": u.get("name", ""),
+                                        "group_1": u.get("group_1", ""),
+                                        "group_2": ", ".join(_parse_user_cat_groups(u, "group_2")),
+                                        "group_3": u.get("group_3", ""),
+                                        "group_4": u.get("group_4", ""),
+                                    }
+                                    u_copy[sel_cat] = ", ".join(new_vals)
+                                    to_upd.append(u_copy)
+                            _update_users_group_membership(to_upd)
+
+                        st.toast(f"🗑️ 「{old_name}」を削除しました。")
+                        st.rerun()
+
+        with st.expander("🔗 まとめ役職・一括グループ設定（例：「シスマネ」「系長」など複数役職を束ねる枠）", expanded=False):
+            st.caption("イベント作成や集計絞り込みで「シスマネ」等を選んだとき、自動的に対象に含める個別役職を設定できます。")
+            umb_list = org_cfg.get("umbrella_groups", [])
+            all_role_choices = list(dict.fromkeys(
+                get_category_names(org_cfg, "group_4")
+                + get_category_names(org_cfg, "group_2")
+                + get_category_names(org_cfg, "group_3")
+            ))
+            for u_idx, umb in enumerate(umb_list):
+                with st.container(border=True):
+                    uc1, uc2, uc3 = st.columns([1.3, 2.5, 1.2])
+                    with uc1:
+                        u_nm = st.text_input("まとめ枠の名称", value=umb["name"], key=f"umb_nm_{u_idx}")
+                    with uc2:
+                        valid_m = [m for m in umb.get("members", []) if m in all_role_choices]
+                        extra_m = [m for m in umb.get("members", []) if m not in all_role_choices]
+                        u_mems = st.multiselect(
+                            "含める役職・グループ",
+                            options=list(dict.fromkeys(all_role_choices + extra_m)),
+                            default=valid_m + extra_m,
+                            key=f"umb_mem_{u_idx}",
+                        )
+                    with uc3:
+                        u_men = st.text_input("Slackメンション", value=umb.get("mention", ""), key=f"umb_men_{u_idx}", placeholder="@managers 等")
+
+                    ub1, ub2 = st.columns([3, 1])
+                    with ub1:
+                        if st.button(f"💾 「{umb['name']}」を更新", key=f"umb_sv_{u_idx}", use_container_width=True):
+                            if u_nm.strip():
+                                umb_list[u_idx] = {
+                                    "name": u_nm.strip(),
+                                    "category": "group_4",
+                                    "members": u_mems,
+                                    "mention": u_men.strip(),
+                                }
+                                save_org_config(org_cfg)
+                                st.toast("✅ まとめ枠を更新しました！")
+                                st.rerun()
+                    with ub2:
+                        if st.button("🗑️ 削除", key=f"umb_del_{u_idx}", use_container_width=True):
+                            umb_list.pop(u_idx)
+                            save_org_config(org_cfg)
+                            st.toast("🗑️ まとめ枠を削除しました。")
+                            st.rerun()
+
+            with st.form("add_umbrella_form", clear_on_submit=True):
+                st.markdown("**➕ 新しいまとめ枠を追加**")
+                na1, na2, na3 = st.columns([1.3, 2.5, 1.2])
+                with na1:
+                    new_u_nm = st.text_input("名称（例: 執行幹部）")
+                with na2:
+                    new_u_mems = st.multiselect("含める役職・グループ", options=all_role_choices)
+                with na3:
+                    new_u_men = st.text_input("Slackメンション（任意）", placeholder="@leaders 等")
+                if st.form_submit_button("➕ まとめ枠を追加", use_container_width=True):
+                    if new_u_nm.strip():
+                        umb_list.append({
+                            "name": new_u_nm.strip(),
+                            "category": "group_4",
+                            "members": new_u_mems,
+                            "mention": new_u_men.strip(),
+                        })
+                        org_cfg["umbrella_groups"] = umb_list
+                        save_org_config(org_cfg)
+                        st.toast(f"✅ まとめ枠「{new_u_nm.strip()}」を追加しました！")
+                        st.rerun()
+
+    # =========================================================
+    # Tab 2: 誰が所属するか（グループ別一括割当 ＆ 個人別編集）
+    # =========================================================
+    with tabs[1]:
+        assign_mode = st.radio(
+            "編集モードを選択",
+            ["🏢 グループを選んでメンバーを一括設定（おすすめ）", "👤 個人を選んでその人の全所属を編集"],
+            horizontal=True,
+            key="org_assign_mode",
+        )
+
+        if assign_mode.startswith("🏢"):
+            c_mc1, c_mc2 = st.columns([1.3, 2])
+            with c_mc1:
+                m_cat = st.selectbox(
+                    "1. カテゴリを選択",
+                    options=["group_1", "group_2", "group_3", "group_4"],
+                    format_func=lambda ck: get_category_label(org_cfg, ck),
+                    key="bulk_mem_cat",
+                )
+            cat_group_names = get_category_names(org_cfg, m_cat)
+            with c_mc2:
+                if cat_group_names:
+                    m_grp = st.selectbox("2. 所属メンバーを設定するグループを選択", options=cat_group_names, key=f"bulk_mem_grp_{m_cat}")
+                else:
+                    m_grp = None
+
+            if not m_grp:
+                st.info("このカテゴリにはまだグループがありません。「1. プロジェクト・系・役職の編集」タブから追加してください。")
+            else:
+                uid_to_user = {str(u["user_id"]): u for u in all_users if u.get("user_id")}
+                all_uids = [str(u["user_id"]) for u in sorted(all_users, key=lambda x: x.get("name", "")) if u.get("user_id")]
+                current_member_uids = [
+                    uid for uid in all_uids
+                    if m_grp in _parse_user_cat_groups(uid_to_user[uid], m_cat)
+                ]
+
+                with st.container(border=True):
+                    st.markdown(f"#### 👥 「{html_lib.escape(m_grp)}」の所属メンバー（現在 {len(current_member_uids)} 名）")
+                    st.caption("メンバーを検索して追加、または「×」で所属解除し、下の保存ボタンを押してください。")
+                    with st.form(f"bulk_assign_form_{m_cat}_{m_grp}"):
+                        selected_uids = st.multiselect(
+                            "所属メンバー",
+                            options=all_uids,
+                            default=current_member_uids,
+                            format_func=lambda uid: f"{uid_to_user[uid].get('name', '不明')} (ID: {uid})",
+                        )
+                        if st.form_submit_button(f"💾 「{m_grp}」の所属メンバーを一括保存する", type="primary", use_container_width=True):
+                            sel_set = set(selected_uids)
+                            cur_set = set(current_member_uids)
+                            changed_uids = sel_set ^ cur_set
+                            if not changed_uids:
+                                st.info("変更はありませんでした。")
+                            else:
+                                to_upd = []
+                                for uid in changed_uids:
+                                    u = uid_to_user[uid]
+                                    g_vals = _parse_user_cat_groups(u, m_cat)
+                                    if uid in sel_set and m_grp not in g_vals:
+                                        g_vals.append(m_grp)
+                                    elif uid not in sel_set and m_grp in g_vals:
+                                        g_vals = [x for x in g_vals if x != m_grp]
+                                    u_copy = {
+                                        "user_id": uid,
+                                        "name": u.get("name", ""),
+                                        "group_1": ", ".join(_parse_user_cat_groups(u, "group_1")),
+                                        "group_2": ", ".join(_parse_user_cat_groups(u, "group_2")),
+                                        "group_3": ", ".join(_parse_user_cat_groups(u, "group_3")),
+                                        "group_4": ", ".join(_parse_user_cat_groups(u, "group_4")),
+                                    }
+                                    u_copy[m_cat] = ", ".join(g_vals)
+                                    to_upd.append(u_copy)
+
+                                cnt = _update_users_group_membership(to_upd)
+                                st.toast(f"✅ 「{m_grp}」のメンバー設定を保存しました！（{cnt}名のプロフィールを更新）")
+                                st.rerun()
+
+        else:
+            if not all_users:
+                st.info("登録ユーザーがいません。")
+            else:
+                sorted_u = sorted(all_users, key=lambda x: x.get("name", ""))
+                sel_u = st.selectbox(
+                    "編集するメンバーを選択",
+                    options=sorted_u,
+                    format_func=lambda u: f"{u.get('name', '')} (ID: {u.get('user_id', '')})",
+                    key="indiv_mem_sel",
+                )
+                uid_sel = str(sel_u["user_id"])
+                u_g1_def = _parse_user_cat_groups(sel_u, "group_1")
+                u_g2_def = _parse_user_cat_groups(sel_u, "group_2")
+                u_g3_def = _parse_user_cat_groups(sel_u, "group_3")
+                u_g4_def = _parse_user_cat_groups(sel_u, "group_4")
+
+                g1_choices = list(dict.fromkeys(get_category_names(org_cfg, "group_1") + u_g1_def))
+                g3_choices = list(dict.fromkeys(get_category_names(org_cfg, "group_3") + u_g3_def))
+
+                with st.container(border=True):
+                    st.markdown(f"#### 👤 {html_lib.escape(sel_u.get('name', ''))} さんの所属編集")
+                    ed_u_g1 = st.multiselect(get_category_label(org_cfg, "group_1"), g1_choices, default=u_g1_def, key=f"ind_g1_{uid_sel}")
+                    g2_choices = get_child_options_for_projects(org_cfg, "group_2", ed_u_g1, extra_keep=u_g2_def)
+                    g4_choices = get_child_options_for_projects(org_cfg, "group_4", ed_u_g1, extra_keep=u_g4_def)
+                    ed_u_g2 = st.multiselect(get_category_label(org_cfg, "group_2"), g2_choices, default=[x for x in u_g2_def if x in g2_choices], key=f"ind_g2_{uid_sel}")
+                    ed_u_g3 = st.multiselect(get_category_label(org_cfg, "group_3"), g3_choices, default=[x for x in u_g3_def if x in g3_choices], key=f"ind_g3_{uid_sel}")
+                    ed_u_g4 = st.multiselect(get_category_label(org_cfg, "group_4"), g4_choices, default=[x for x in u_g4_def if x in g4_choices], key=f"ind_g4_{uid_sel}")
+
+                    if st.button(f"💾 {sel_u.get('name', '')} さんの所属を保存", type="primary", use_container_width=True, key=f"sv_ind_{uid_sel}"):
+                        _update_users_group_membership([{
+                            "user_id": uid_sel,
+                            "name": sel_u.get("name", ""),
+                            "group_1": ", ".join(ed_u_g1),
+                            "group_2": ", ".join(ed_u_g2),
+                            "group_3": ", ".join(ed_u_g3),
+                            "group_4": ", ".join(ed_u_g4),
+                        }])
+                        st.toast(f"✅ {sel_u.get('name', '')} さんの所属を更新しました！")
+                        st.rerun()
+
+    # =========================================================
+    # Tab 3: Slackメンション方法の一括設定 ＆ テスト送信
+    # =========================================================
+    with tabs[2]:
+        st.markdown(_compact_html("""
+        <div style="background:#f8fafc; border:1px solid #cbd5e1; border-left:4px solid #0284c7; border-radius:10px; padding:12px 14px; margin-bottom:14px; font-size:13px; line-height:1.6; color:#334155;">
+            <b>📣 指定できるSlackメンション形式ガイド</b><br>
+            ・<b><code>@cubesat</code> などのハンドル名</b>：そのまま <code>@cubesat</code> と入力（複数指定する場合はスペース区切り）<br>
+            ・<b>SlackユーザーグループID（確実・推奨）</b>：<code>S01234ABCDE</code> または <code>&lt;!subteam^S01234ABCDE&gt;</code> と入力すると、Webhook経由でも確実にグループ全員へ通知が届きます（Slackのユーザーグループ詳細からIDをコピーできます）<br>
+            ・<b>全体・個人メンション</b>：<code>@channel</code> / <code>@here</code> / 個人ID <code>U01234ABCDE</code><br>
+            ・<b>メンションなし（空欄）</b>：イベント表示対象は絞り込みつつ、Slack上ではメンションを飛ばしません
+        </div>
+        """), unsafe_allow_html=True)
+
+        with st.form("bulk_slack_mentions_form"):
+            st.markdown("##### 🌐 1. 「全員に公開」イベント作成時のメンション")
+            cur_all_m = org_cfg.get("all_members_mention", "<!channel>")
+            all_preset_opts = ["<!channel>", "<!here>", "", "CUSTOM"]
+            preset_labels = {
+                "<!channel>": "📢 @channel（チャンネル全員に通知・デフォルト）",
+                "<!here>": "🟢 @here（オンラインのメンバーのみ通知）",
+                "": "🔕 メンションを付けない（メッセージのみ投稿）",
+                "CUSTOM": "✏️ カスタム指定",
+            }
+            def_preset = cur_all_m if cur_all_m in ("<!channel>", "<!here>", "") else "CUSTOM"
+            sel_all_preset = st.radio(
+                "全員公開時のメンション方法",
+                options=all_preset_opts,
+                index=all_preset_opts.index(def_preset),
+                format_func=lambda k: preset_labels[k],
+                horizontal=True,
+            )
+            custom_all_txt = st.text_input(
+                "カスタム指定の場合のメンション文字列",
+                value=("" if def_preset != "CUSTOM" else cur_all_m),
+                placeholder="例: <!subteam^S01234567> または @all-members",
+            )
+
+            st.markdown("---")
+            st.markdown("##### 🏷️ 2. 各グループ選択時のSlackメンション一覧")
+            mention_inputs = {}
+            for ck in ["group_1", "group_2", "group_3", "group_4"]:
+                c_items = org_cfg["categories"][ck]["items"]
+                if not c_items:
+                    continue
+                st.markdown(f"**{get_category_label(org_cfg, ck)}**")
+                m_cols = st.columns(2)
+                for idx, it in enumerate(c_items):
+                    with m_cols[idx % 2]:
+                        mention_inputs[(ck, idx)] = st.text_input(
+                            it["name"],
+                            value=it.get("mention", ""),
+                            placeholder="未設定（通知なし）",
+                            key=f"m_inp_{ck}_{idx}_{it['name']}",
+                        )
+
+            umb_inputs = {}
+            if org_cfg.get("umbrella_groups"):
+                st.markdown("**🔗 まとめ役職・一括枠**")
+                u_cols = st.columns(2)
+                for idx, umb in enumerate(org_cfg["umbrella_groups"]):
+                    with u_cols[idx % 2]:
+                        umb_inputs[idx] = st.text_input(
+                            f"{umb['name']}（まとめ枠）",
+                            value=umb.get("mention", ""),
+                            placeholder="未設定（通知なし）",
+                            key=f"m_umb_{idx}_{umb['name']}",
+                        )
+
+            if st.form_submit_button("💾 全グループのメンション設定を一括保存する", type="primary", use_container_width=True):
+                org_cfg["all_members_mention"] = custom_all_txt.strip() if sel_all_preset == "CUSTOM" else sel_all_preset
+                for (ck, idx), val in mention_inputs.items():
+                    if idx < len(org_cfg["categories"][ck]["items"]):
+                        org_cfg["categories"][ck]["items"][idx]["mention"] = val.strip()
+                for idx, val in umb_inputs.items():
+                    if idx < len(org_cfg["umbrella_groups"]):
+                        org_cfg["umbrella_groups"][idx]["mention"] = val.strip()
+                save_org_config(org_cfg)
+                st.toast("✅ Slackメンション設定を保存しました！")
+                st.rerun()
+
+        with st.expander("🔔 Slackメンションの動作テスト送信", expanded=False):
+            st.caption("設定したメンションが実際のSlackチャンネルで青くリンク化・通知されるかテスト送信できます。")
+            test_candidates = []
+            for ck in ["group_1", "group_2", "group_3", "group_4"]:
+                for it in org_cfg["categories"][ck]["items"]:
+                    if it.get("mention"):
+                        _, pl = normalize_slack_mention_token(it["mention"])
+                        test_candidates.append((f"{it['name']} → {pl}", pl))
+            for umb in org_cfg.get("umbrella_groups", []):
+                if umb.get("mention"):
+                    _, pl = normalize_slack_mention_token(umb["mention"])
+                    test_candidates.append((f"{umb['name']} → {pl}", pl))
+
+            tc1, tc2 = st.columns([2, 1])
+            with tc1:
+                manual_test_str = st.text_input(
+                    "テスト送信するメンション文字列",
+                    value=(test_candidates[0][1] if test_candidates else "@here"),
+                    placeholder="例: @cubesat または S01234ABCDE",
+                    key="org_test_slack_txt",
+                )
+            with tc2:
+                st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+                if st.button("🔔 Slackへテスト送信", use_container_width=True):
+                    _, formatted_tok = normalize_slack_mention_token(manual_test_str)
+                    if not formatted_tok:
+                        st.warning("テストするメンションを入力してください。")
+                    else:
+                        res = call_gas("test_slack_mention", {"payload": {"slack_id": formatted_tok}}, method="POST")
+                        if res.get("status") == "success":
+                            st.success(f"Slackへ `{formatted_tok}` のテスト通知を送信しました！チャンネルを確認してください。")
+                        else:
+                            st.error(f"送信に失敗しました: {res.get('message', '')}")
+
+    # =========================================================
+    # Tab 4: 編集権限・初期値リセット（top_admin専用）
+    # =========================================================
+    if caller_role == "top_admin" and len(tabs) >= 4:
+        with tabs[3]:
+            with st.container(border=True):
+                st.markdown("##### 🔐 この画面の操作権限設定")
+                allow_adm = st.checkbox(
+                    "🛠️ 管理者（admin）にも「🏢 所属・メンション管理」画面の閲覧・編集を許可する",
+                    value=bool(org_cfg.get("allow_admin_manage", True)),
+                )
+                if st.button("💾 権限設定を保存", type="primary"):
+                    org_cfg["allow_admin_manage"] = allow_adm
+                    save_org_config(org_cfg)
+                    st.toast("✅ 権限設定を更新しました！")
+                    st.rerun()
+
+            with st.expander("⚠️ 所属項目・メンション設定を初期状態に戻す"):
+                st.warning("プロジェクト・系・委員会・役職の選択肢リストとメンション設定をデフォルトに戻します（※各ユーザーの登録アカウント自体は削除されません）。")
+                if st.checkbox("初期状態に戻すことを確認しました", key="confirm_org_reset"):
+                    if st.button("🔄 デフォルト設定にリセットする"):
+                        save_org_config(copy.deepcopy(DEFAULT_ORG_CONFIG))
+                        st.toast("初期設定にリセットしました。")
+                        st.rerun()
+
+
 def render_admin_view(user):
-    c_adm_title, c_adm_act = st.columns([3, 1.2])
+    org_cfg = get_org_config()
+    c_adm_title, c_adm_org, c_adm_act = st.columns([2.4, 1.2, 1.1])
     with c_adm_title:
         st.title("⚙️ 管理者ダッシュボード")
+    with c_adm_org:
+        st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+        if can_manage_org(user, org_cfg):
+            if st.button("🏢 所属・メンション管理", key="adm_jump_org", use_container_width=True):
+                st.session_state.current_menu = "org_manage"
+                st.rerun()
     with c_adm_act:
         st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
         if st.button("➕ イベント新規作成へ", key="adm_jump_create", use_container_width=True, type="primary"):
@@ -4683,9 +5584,13 @@ def render_admin_view(user):
     with tab_manage:
         all_users_admin = _fetch_all_users_cached()
         user_map = {u.get("user_id"): u.get("name") for u in all_users_admin}
-        all_g1 = sort_groups(list({g.strip() for u in all_users_admin for g in str(u.get("group_1", "")).split(",") if g.strip()}), MASTER_G1)
-        all_g2 = sort_groups(list({g.strip() for u in all_users_admin for g in str(u.get("group_2", "")).split(",") if g.strip()}), MASTER_G2)
-        all_g3 = sort_groups(list({g.strip() for u in all_users_admin for g in str(u.get("group_3", "")).split(",") if g.strip()}), MASTER_G3)
+        cfg_g1 = get_category_names(org_cfg, "group_1")
+        cfg_g2 = get_category_names(org_cfg, "group_2")
+        cfg_g3 = get_category_names(org_cfg, "group_3")
+        all_g1 = sort_groups(list(set(cfg_g1) | {g.strip() for u in all_users_admin for g in str(u.get("group_1", "")).split(",") if g.strip()}), cfg_g1)
+        all_g2 = sort_groups(list(set(cfg_g2) | {LEGACY_G2_ALIASES.get(g.strip(), g.strip()) for u in all_users_admin for g in str(u.get("group_2", "")).split(",") if g.strip()}), cfg_g2)
+        all_g3 = sort_groups(list(set(cfg_g3) | {g.strip() for u in all_users_admin for g in str(u.get("group_3", "")).split(",") if g.strip()}), cfg_g3)
+        all_g4_opts = get_g4_target_options(org_cfg, extra_values=sorted({g.strip() for u in all_users_admin for g in str(u.get("group_4", "")).split(",") if g.strip()}))
 
         all_events = [normalize_event_dict(d) for d in _fetch_all_events_cached()]
 
@@ -4806,7 +5711,7 @@ def render_admin_view(user):
                                     t_g1_def = [g for g in tg if g in all_g1]
                                     t_g2_def = [g for g in tg if g in all_g2]
                                     t_g3_def = [g for g in tg if g in all_g3]
-                                    t_g4_def = [g for g in tg if g in MASTER_G4_OPTS]
+                                    t_g4_def = [g for g in tg if g in all_g4_opts]
                                     t_users_def = [u for u in all_users_admin if u["user_id"] in tu]
                             except Exception:
                                 pass
@@ -4814,11 +5719,11 @@ def render_admin_view(user):
                         edit_is_all = st.checkbox("✅ 全員に公開する", value=is_all_members_def, key="edit_all_members")
                         col_t1, col_t2 = st.columns(2)
                         with col_t1:
-                            edit_g1 = st.multiselect("🚀 プロジェクト", all_g1, default=t_g1_def, key="edit_g1")
-                            edit_g3 = st.multiselect("🏢 委員会", all_g3, default=t_g3_def, key="edit_g3")
-                            edit_g4 = st.multiselect("👑 役職", MASTER_G4_OPTS, default=t_g4_def, key="edit_g4")
+                            edit_g1 = st.multiselect(get_category_label(org_cfg, "group_1"), all_g1, default=t_g1_def, key="edit_g1")
+                            edit_g3 = st.multiselect(get_category_label(org_cfg, "group_3"), all_g3, default=t_g3_def, key="edit_g3")
+                            edit_g4 = st.multiselect(get_category_label(org_cfg, "group_4"), all_g4_opts, default=t_g4_def, key="edit_g4")
                         with col_t2:
-                            edit_g2 = st.multiselect("🔧 系", all_g2, default=t_g2_def, key="edit_g2")
+                            edit_g2 = st.multiselect(get_category_label(org_cfg, "group_2"), all_g2, default=t_g2_def, key="edit_g2")
                             edit_users = st.multiselect(
                                 "👤 特定の個人",
                                 sorted(all_users_admin, key=lambda x: x.get("name", "")),
@@ -4834,14 +5739,7 @@ def render_admin_view(user):
                                 new_dl_str = f"{new_dl_date.strftime('%Y-%m-%d')} {new_dl_time.strftime('%H:%M')}"
                                 new_scope_json = ""
                                 if not edit_is_all:
-                                    expanded_g4 = []
-                                    for g in edit_g4:
-                                        if g == "シスマネ":
-                                            expanded_g4.extend(["ミッションシスマネ", "電源シスマネ", "構造シスマネ", "通信シスマネ", "姿勢シスマネ", "熱シスマネ", "C＆DHシスマネ", "シスマネ"])
-                                        elif g == "系長":
-                                            expanded_g4.extend(["燃焼系長", "推進系長", "構造系長", "電装系長", "エンジン系長", "系長"])
-                                        else:
-                                            expanded_g4.append(g)
+                                    expanded_g4 = expand_umbrella_selection(edit_g4, org_cfg)
                                     new_scope_json = json.dumps({"groups": edit_g1 + edit_g2 + edit_g3 + expanded_g4, "users": [u["user_id"] for u in edit_users]})
 
                                 updates = {
@@ -5628,18 +6526,22 @@ def render_grid_event_view(event, user, can_view_details, can_confirm, is_closed
     all_res_data = st.session_state.event_responses
     all_names = sorted({r.get("user_name", "不明") for r in all_res_data})
 
-    all_g1, all_g2, all_g3 = set(), set(), set()
+    org_cfg = get_org_config()
+    all_g1, all_g2, all_g3, all_g4 = set(), set(), set(), set()
     for r in all_res_data:
         for g in str(r.get("group_1", "")).split(","):
             if g.strip(): all_g1.add(g.strip())
         for g in str(r.get("group_2", "")).split(","):
-            if g.strip(): all_g2.add(g.strip())
+            if g.strip(): all_g2.add(LEGACY_G2_ALIASES.get(g.strip(), g.strip()))
         for g in str(r.get("group_3", "")).split(","):
             if g.strip(): all_g3.add(g.strip())
+        for g in str(r.get("group_4", "")).split(","):
+            if g.strip(): all_g4.add(g.strip())
 
-    all_g1_sorted = sort_groups(list(all_g1), MASTER_G1)
-    all_g2_sorted = sort_groups(list(all_g2), MASTER_G2)
-    all_g3_sorted = sort_groups(list(all_g3), MASTER_G3)
+    all_g1_sorted = sort_groups(list(all_g1), get_category_names(org_cfg, "group_1"))
+    all_g2_sorted = sort_groups(list(all_g2), get_category_names(org_cfg, "group_2"))
+    all_g3_sorted = sort_groups(list(all_g3), get_category_names(org_cfg, "group_3"))
+    all_g4_filter_opts = get_g4_target_options(org_cfg, extra_values=sorted(all_g4))
 
     req_user_ids = set()
     req_names = []
@@ -5693,11 +6595,11 @@ def render_grid_event_view(event, user, can_view_details, can_confirm, is_closed
             with st.form("filter_form"):
                 f_col1, f_col2 = st.columns(2)
                 with f_col1:
-                    f_g1 = st.multiselect("🚀 プロジェクト", all_g1_sorted)
-                    f_g3 = st.multiselect("🏢 委員会", all_g3_sorted)
-                    f_g4 = st.multiselect("👑 役職", MASTER_G4_OPTS)
+                    f_g1 = st.multiselect(get_category_label(org_cfg, "group_1"), all_g1_sorted)
+                    f_g3 = st.multiselect(get_category_label(org_cfg, "group_3"), all_g3_sorted)
+                    f_g4 = st.multiselect(get_category_label(org_cfg, "group_4"), all_g4_filter_opts)
                 with f_col2:
-                    f_g2 = st.multiselect("🔧 系", all_g2_sorted)
+                    f_g2 = st.multiselect(get_category_label(org_cfg, "group_2"), all_g2_sorted)
                     if can_view_details:
                         f_names = st.multiselect("👤 特定の個人", all_names)
                     else:
@@ -5982,18 +6884,22 @@ def render_options_event_view(event, user, can_view_details, can_confirm, is_clo
     all_res_data = st.session_state.event_responses
     all_names = sorted({r.get("user_name", "不明") for r in all_res_data})
 
-    all_g1, all_g2, all_g3 = set(), set(), set()
+    org_cfg = get_org_config()
+    all_g1, all_g2, all_g3, all_g4 = set(), set(), set(), set()
     for r in all_res_data:
         for g in str(r.get("group_1", "")).split(","):
             if g.strip(): all_g1.add(g.strip())
         for g in str(r.get("group_2", "")).split(","):
-            if g.strip(): all_g2.add(g.strip())
+            if g.strip(): all_g2.add(LEGACY_G2_ALIASES.get(g.strip(), g.strip()))
         for g in str(r.get("group_3", "")).split(","):
             if g.strip(): all_g3.add(g.strip())
+        for g in str(r.get("group_4", "")).split(","):
+            if g.strip(): all_g4.add(g.strip())
 
-    all_g1_sorted = sort_groups(list(all_g1), MASTER_G1)
-    all_g2_sorted = sort_groups(list(all_g2), MASTER_G2)
-    all_g3_sorted = sort_groups(list(all_g3), MASTER_G3)
+    all_g1_sorted = sort_groups(list(all_g1), get_category_names(org_cfg, "group_1"))
+    all_g2_sorted = sort_groups(list(all_g2), get_category_names(org_cfg, "group_2"))
+    all_g3_sorted = sort_groups(list(all_g3), get_category_names(org_cfg, "group_3"))
+    all_g4_filter_opts = get_g4_target_options(org_cfg, extra_values=sorted(all_g4))
 
     req_user_ids = set()
     req_names = []
@@ -6024,11 +6930,11 @@ def render_options_event_view(event, user, can_view_details, can_confirm, is_clo
             with st.form("opt_filter_form"):
                 f_col1, f_col2 = st.columns(2)
                 with f_col1:
-                    f_g1 = st.multiselect("🚀 プロジェクト", all_g1_sorted, key="f2_g1")
-                    f_g3 = st.multiselect("🏢 委員会", all_g3_sorted, key="f2_g3")
-                    f_g4 = st.multiselect("👑 役職", MASTER_G4_OPTS, key="f2_g4")
+                    f_g1 = st.multiselect(get_category_label(org_cfg, "group_1"), all_g1_sorted, key="f2_g1")
+                    f_g3 = st.multiselect(get_category_label(org_cfg, "group_3"), all_g3_sorted, key="f2_g3")
+                    f_g4 = st.multiselect(get_category_label(org_cfg, "group_4"), all_g4_filter_opts, key="f2_g4")
                 with f_col2:
-                    f_g2 = st.multiselect("🔧 系", all_g2_sorted, key="f2_g2")
+                    f_g2 = st.multiselect(get_category_label(org_cfg, "group_2"), all_g2_sorted, key="f2_g2")
                     if can_view_details:
                         f_names = st.multiselect("👤 特定の個人", all_names, key="f2_names")
                     else:
@@ -6343,6 +7249,8 @@ def main():
         render_create_event_view(user)
     elif cur_menu == "admin" and user_role in ["admin", "top_admin"]:
         render_admin_view(user)
+    elif cur_menu == "org_manage" and can_manage_org(user):
+        render_org_management_view(user)
     else:
         if not current_ev_id:
             render_dashboard_view(events, user)
